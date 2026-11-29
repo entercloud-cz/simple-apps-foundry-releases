@@ -1,0 +1,11 @@
+{
+  "rule": "E21",
+  "description": "deploy_demo() removes the demo before it compares the removal list with the approved plan's.",
+  "patches": [
+    {
+      "file": "scripts/platform/deploy.sh",
+      "find": "    saf_cli environment demo-removal --names \"$names\" --subscription \"$subscription\" \"${record_args[@]}\" --output \"$removal\" > /dev/null\n",
+      "replace": "    saf_cli environment demo-removal --names \"$names\" --subscription \"$subscription\" \"${record_args[@]}\" --output \"$removal\" > /dev/null\n    plat_demo_remove \"$removal\"\n"
+    }
+  ]
+}

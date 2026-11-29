@@ -1,0 +1,11 @@
+{
+  "rule": "E21",
+  "description": "plat_demo_remove() also deletes the platform resource group.",
+  "patches": [
+    {
+      "file": "scripts/platform/plat-lib.sh",
+      "find": "  saf_info \"  deleting the resource group $rg\"\n",
+      "replace": "  saf_info \"  deleting the resource group $rg\"\n  az group delete --name \"$(plat_name \"$names\" platformResourceGroup)\" --yes --only-show-errors\n"
+    }
+  ]
+}
