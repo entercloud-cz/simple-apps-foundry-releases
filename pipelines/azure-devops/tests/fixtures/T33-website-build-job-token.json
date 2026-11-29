@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "The website's npm build job maps the job token into its build step.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "              displayName: Build the website (npm ci --ignore-scripts, npm run build) and pack site.tar\n              env:\n",
+      "replace": "              displayName: Build the website (npm ci --ignore-scripts, npm run build) and pack site.tar\n              env:\n                SYSTEM_ACCESSTOKEN: $(System.AccessToken)\n"
+    }
+  ]
+}

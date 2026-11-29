@@ -1,0 +1,28 @@
+{
+  "description": "A push to the branch draft: stage draft_prod, the publish job to the draft account (no lease, no deploy event).",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/draft"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "draft_prod"
+    ]
+  }
+}

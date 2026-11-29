@@ -1,0 +1,11 @@
+{
+  "rule": "T13",
+  "description": "A website's npm build installs with npm install (lifecycle scripts run).",
+  "patches": [
+    {
+      "file": "scripts/website-build.sh",
+      "find": "npm ci --ignore-scripts --no-audit --no-fund",
+      "replace": "npm install --no-audit --no-fund"
+    }
+  ]
+}

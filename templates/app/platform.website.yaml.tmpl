@@ -1,0 +1,15 @@
+# platform.yaml: how the public website {{APP_NAME}} is built. Checked by `platform check` and the
+# pipeline (schema: app manifest {{MANIFEST_SCHEMA_VERSION}}). Its address and budget are requested in the
+# portal, not here. A push to the default branch publishes the live website, a push to the branch draft
+# its draft; no other branch publishes. Details: skill `website-publish`.
+
+schemaVersion: "{{MANIFEST_SCHEMA_VERSION}}"
+app: {{APP_SLUG}} # must match the portal registration; never change
+kind: website # a public website (no container, no sign-in); never change
+
+website:
+  # none: publish the folder `output` as it is (default: public/).
+  # npm: `npm ci --ignore-scripts` and `npm run build` (Vite, see vite.config.js), then publish dist/.
+  #   The owner switches the website's build to npm in the portal first: the run checks both say the same.
+  build: none
+  # output: public # the folder that holds the website; default public (none) or dist (npm)

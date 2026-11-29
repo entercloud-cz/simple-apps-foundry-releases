@@ -1,0 +1,25 @@
+# The look of {{APP_NAME}}
+
+The website's theme: its colours, fonts and corner radius, chosen when it was requested in the
+portal. The platform wrote it once, when it created the repository. From now on it is the website's
+own code: changing the theme in the portal later changes nothing here.
+
+| File | Contents |
+|---|---|
+| `public/theme/theme.css` | the theme as CSS variables on `:root` (`--brand-primary`, `--brand-on-primary`, `--brand-background`, `--brand-surface`, `--brand-text`, `--brand-muted-text`, `--brand-border`, `--brand-accent`, `--brand-font`, `--brand-heading-font`, `--brand-radius`), published with the website and linked by every page |
+| `theme/theme.json` (this folder) | the same values as data (`id`, `name`, `description`, `logoUrl` when the theme has a logo, `tokens`); not published |
+
+Style everything with the variables (`color: var(--brand-text)`), never hard-coded values. The AI
+agent's `website-look` skill has the rules: contrast, accessibility, the logo.
+
+## Own brand: replace the placeholders
+
+If `theme.json` has `"placeholder": true`, the website asked for its own brand and the values are
+placeholders. Replace them in **both** files with your brand's colours, fonts and corner radius, then
+delete `"placeholder": true` and the `PLACEHOLDERS` comment at the top of `public/theme/theme.css`.
+
+- Text must stay readable: at least 4.5:1 contrast between text and its background (WCAG AA).
+- Fonts: fonts installed on visitors' devices, or font files kept in this repository if their
+  licence allows it. Never fonts loaded from another website.
+
+Change both files together so they keep the same values, and note the change in `CHANGELOG.md`.

@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "The untrusted build job runs for every website, not only for build npm.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "      - ${{ if and(eq(parameters.action, 'deliver'), eq(format('{0}', parameters.app.build), 'npm')) }}:\n        - job: build",
+      "replace": "      - ${{ if eq(parameters.action, 'deliver') }}:\n        - job: build"
+    }
+  ]
+}

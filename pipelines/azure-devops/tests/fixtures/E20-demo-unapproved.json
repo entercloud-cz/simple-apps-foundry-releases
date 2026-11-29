@@ -1,0 +1,11 @@
+{
+  "rule": "E20",
+  "description": "deploy_demo() deploys before it compares the demo's inputs with the approved plan's.",
+  "patches": [
+    {
+      "file": "scripts/platform/deploy.sh",
+      "find": "  plat_demo_inputs auto \"$inputs_d\"\n",
+      "replace": "  plat_demo_inputs auto \"$inputs_d\"\n  plat_arm create demo \"$inputs_d\" demo-early \"$PLAT_DIR/demo-early.json\"\n"
+    }
+  ]
+}

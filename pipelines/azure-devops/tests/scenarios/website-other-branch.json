@@ -1,0 +1,28 @@
+{
+  "description": "A website's run for another branch fails compilation: only the default branch and draft publish.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/feature/new-page"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "errors": [
+      "a website publishes only its default branch (the live website) and the branch draft (its draft)"
+    ]
+  }
+}

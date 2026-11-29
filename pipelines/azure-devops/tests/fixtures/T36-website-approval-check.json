@@ -1,0 +1,11 @@
+{
+  "rule": "T36",
+  "description": "platform ado gives a website's environment an Approval check (the website branch no longer returns early).",
+  "patches": [
+    {
+      "file": "@ado-plan.ts",
+      "find": "        settings.ensureProtectionOfBranch,\n      ),\n    );\n    return out;\n  }",
+      "replace": "        settings.ensureProtectionOfBranch,\n      ),\n    );\n  }"
+    }
+  ]
+}

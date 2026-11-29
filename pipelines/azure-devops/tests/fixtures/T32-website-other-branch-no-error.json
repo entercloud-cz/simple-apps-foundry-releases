@@ -1,0 +1,11 @@
+{
+  "rule": "T32",
+  "description": "Another branch publishes the draft instead of failing compilation.",
+  "patches": [
+    {
+      "file": "templates/stages/website-publish.yml",
+      "find": "    - ${{ elseif eq(variables['Build.SourceBranch'], 'refs/heads/draft') }}:",
+      "replace": "    - ${{ elseif ne(variables['Build.SourceBranch'], parameters.app.defaultBranch) }}:"
+    }
+  ]
+}
