@@ -1,0 +1,10 @@
+{
+  "rule": "E11",
+  "description": "A platform script deletes a role assignment outside plat_demo_remove(), the one exception (rule E21).",
+  "patches": [
+    {
+      "file": "scripts/platform/deploy.sh",
+      "append": "az role assignment delete --ids \"$id\" --only-show-errors --output none\n"
+    }
+  ]
+}
