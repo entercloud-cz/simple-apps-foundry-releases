@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "The website's build job doesn't publish its content as `site`.",
+  "patches": [
+    {
+      "file": "templates/stages/website-verify.yml",
+      "find": "              artifact: site\n",
+      "replace": "              artifact: site-content\n"
+    }
+  ]
+}

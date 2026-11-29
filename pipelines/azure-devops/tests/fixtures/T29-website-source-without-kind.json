@@ -1,0 +1,11 @@
+{
+  "rule": "T29",
+  "description": "A website's source stage checks the source run as an app's.",
+  "patches": [
+    {
+      "file": "templates/stages/website-source.yml",
+      "find": "                  SAF_KIND: website\n",
+      "replace": ""
+    }
+  ]
+}

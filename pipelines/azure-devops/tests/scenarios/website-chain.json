@@ -1,0 +1,38 @@
+{
+  "description": "A website through dev -> test -> prod: each promotion environment after its source, no preview stage.",
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "dev",
+        "kind": "nonprod",
+        "promoteFrom": ""
+      },
+      {
+        "name": "test",
+        "kind": "nonprod",
+        "promoteFrom": "dev"
+      },
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": "test"
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "verify",
+      "deploy_dev",
+      "deploy_test",
+      "deploy_prod"
+    ]
+  }
+}

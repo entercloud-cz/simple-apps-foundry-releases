@@ -1,0 +1,40 @@
+# {{APP_NAME}}
+
+{{APP_DESCRIPTION}}
+
+A public website: anyone on the internet can read it, without signing in.
+
+- **In the portal:** {{APP_PORTAL_URL}} (its addresses, versions, costs, production)
+- **Changes:** [CHANGELOG.md](CHANGELOG.md)
+
+## Who it is for and who looks after it
+
+<!-- Describe the visitors and who keeps the content current. -->
+
+| | |
+|---|---|
+| Visitors | _e.g. guests and partners_ |
+| Content | _e.g. the marketing team_ |
+
+## Sections
+
+<!-- The website's main pages, one line each. Update when a page is added or removed. -->
+
+- Start page (`public/index.html`)
+
+## Change it
+
+The website is the folder `public/`: HTML pages, `css/`, `js/`, `images/` and its look in
+`theme/theme.css`. Only files meant for the public belong there.
+
+## Preview it on your computer
+
+You need: {{PREREQUISITES}}.
+
+```bash
+{{INSTALL_COMMAND}}
+{{DEV_COMMAND}}
+```
+
+Then open {{LOCAL_URL}}. Run the platform checks with `platform check` before committing. A push
+publishes the website to the test address; production is released from the portal.

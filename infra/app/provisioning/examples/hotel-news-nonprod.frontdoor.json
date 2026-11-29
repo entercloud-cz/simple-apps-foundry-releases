@@ -1,0 +1,16 @@
+{
+  "prefix": "contoso",
+  "environmentName": "nonprod",
+  "slug": "hotel-news",
+  "networkMode": null,
+  "cell": null,
+  "website": {
+    "generation": 0
+  },
+  "hostName": "hotel-news-test.contoso.com",
+  "dnsZoneId": "",
+  "retainedHostName": "",
+  "retainedDnsZoneId": "",
+  "dnsZone": "contoso.com",
+  "dnsProvider": "azureDns"
+}

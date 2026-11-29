@@ -1,0 +1,11 @@
+{
+  "rule": "T06",
+  "description": "The website's verify stage uses a service connection.",
+  "patches": [
+    {
+      "file": "templates/stages/website-verify.yml",
+      "find": "            displayName: Publish site\n            inputs:\n",
+      "replace": "            displayName: Publish site\n            inputs:\n              azureSubscription: sc-hotel-news-nonprod\n"
+    }
+  ]
+}

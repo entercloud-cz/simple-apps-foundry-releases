@@ -1,0 +1,11 @@
+{
+  "rule": "T23",
+  "description": "A website gets a prod preview stage.",
+  "patches": [
+    {
+      "file": "app-delivery.yml",
+      "find": "          - template: templates/stages/website-promote.yml",
+      "replace": "          - ${{ if eq(env.kind, 'prod') }}:\n            - template: templates/stages/preview.yml\n              parameters:\n                app: ${{ parameters.app }}\n                environment: ${{ env }}\n                action: ${{ parameters.action }}\n                sourceRunId: ${{ parameters.sourceRunId }}\n          - template: templates/stages/website-promote.yml"
+    }
+  ]
+}

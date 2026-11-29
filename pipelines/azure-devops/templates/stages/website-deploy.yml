@@ -1,0 +1,152 @@
+# Stage `deploy_<env>` of a public website in ONE build environment (promoteFrom == ''; ADR-0080
+# section 8).
+#
+# Runs after `verify` only when the scan job's `decide` step said the triggering branch may deploy
+# (platform.yaml deploy.branches). The deployment job is the only place with Azure credentials: the
+# website's own service connection sc-{slug}-{env} (its delivery identity, whose one role is Storage
+# Blob Data Contributor on the website's storage account) and ADO environment {slug}-{env}. All steps
+# are fixed here; the website repo is not checked out.
+#
+# Inputs are the artifacts `release-manifest` (release-manifest.json + site-files.json) and `site` of
+# this run (action redeploy: of the earlier run, republished by stage `source`).
+# scripts/website-deploy.sh checks every file of site.tar against site-files.json and the content hash
+# before any Azure call, applies the newer-run guard (saf-release/release.json, deliver only), uploads
+# the content to $web with Entra ID (no key, no SAS), deletes what the new content no longer has,
+# writes the release marker and reads the index document back. No ARM deployment. The job's last step
+# reports the deploy to the portal (steps/deployment-finish.yml, ADR-0037). Both actions end with job
+# `retain` (retention lease on the run whose content was deployed).
+
+parameters:
+  - name: app
+    type: object
+  - name: environment
+    type: object
+  - name: action
+    type: string
+    default: deliver
+    values:
+      - deliver
+      - redeploy
+  - name: sourceRunId
+    type: number
+    default: 0
+
+stages:
+  - stage: deploy_${{ parameters.environment.name }}
+    displayName: Deploy ${{ parameters.environment.name }}
+    ${{ if eq(parameters.action, 'redeploy') }}:
+      dependsOn: source
+      condition: succeeded()
+    ${{ else }}:
+      dependsOn: verify
+      condition: and(succeeded(), eq(dependencies.verify.outputs['scan.decide.deployBuildEnvironments'], 'true'))
+    isSkippable: false
+    lockBehavior: runLatest
+    pool:
+      name: Azure Pipelines
+      vmImage: ubuntu-24.04
+    jobs:
+      - deployment: release
+        displayName: Publish the website to ${{ parameters.environment.name }}
+        pool:
+          name: Azure Pipelines
+          vmImage: ubuntu-24.04
+        environment: ${{ parameters.app.slug }}-${{ parameters.environment.name }}
+        timeoutInMinutes: 60
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # Deployment jobs download every artifact of the run unless told otherwise.
+                - download: none
+                - template: ../steps/deployment-setup.yml
+                  parameters:
+                    tools: [node, bicep]
+                - task: DownloadPipelineArtifact@2
+                  displayName: Download release-manifest
+                  inputs:
+                    buildType: current
+                    artifactName: release-manifest
+                    targetPath: $(Pipeline.Workspace)/release-manifest
+                  target:
+                    commands: restricted
+                - task: DownloadPipelineArtifact@2
+                  displayName: Download site
+                  inputs:
+                    buildType: current
+                    artifactName: site
+                    targetPath: $(Pipeline.Workspace)/site
+                  target:
+                    commands: restricted
+                # AzureCLI@2 logs in with the service connection (workload identity federation) in its
+                # own AZURE_CONFIG_DIR. Restricted: the script uses only task.logissue; it sets no
+                # variables.
+                - task: AzureCLI@2
+                  displayName: Verify the content, upload it to $web, smoke test
+                  inputs:
+                    azureSubscription: sc-${{ parameters.app.slug }}-${{ parameters.environment.name }}
+                    scriptType: bash
+                    scriptLocation: scriptPath
+                    scriptPath: $(Pipeline.Workspace)/s/core/pipelines/azure-devops/scripts/website-deploy.sh
+                    addSpnToEnvironment: false
+                    useGlobalConfig: false
+                    failOnStandardError: false
+                    workingDirectory: $(Pipeline.Workspace)
+                  env:
+                    SAF_SLUG: ${{ parameters.app.slug }}
+                    SAF_ENV_NAME: ${{ parameters.environment.name }}
+                    SAF_ACTION: ${{ parameters.action }}
+                    SAF_SERVICE_CONNECTION: sc-${{ parameters.app.slug }}-${{ parameters.environment.name }}
+                    SAF_ADO_ENVIRONMENT: ${{ parameters.app.slug }}-${{ parameters.environment.name }}
+                  target:
+                    commands: restricted
+                - template: ../steps/deployment-finish.yml
+                  parameters:
+                    app: ${{ parameters.app }}
+                    environment: ${{ parameters.environment }}
+
+      # Retention lease on the run whose content was deployed (deliver: this run; redeploy: the source
+      # run), so a later redeploy or rollback can still read its `site`. Normal job: no website code,
+      # no Azure credentials, no artifact download; the job token only in the lease step.
+      # TODO(verify) ADO-22: the job token may create retention leases (POST _apis/build/retention/leases).
+      - job: retain
+        displayName: Retain the artifacts of the deployed run
+        dependsOn: release
+        condition: succeeded()
+        pool:
+          name: Azure Pipelines
+          vmImage: ubuntu-24.04
+        timeoutInMinutes: 10
+        steps:
+          - checkout: core
+            path: s/core
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - template: ../steps/install-tools.yml
+            parameters:
+              tools: [node]
+          - template: ../steps/platform-cli.yml
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/retain.sh"
+            displayName: Retention lease (${{ parameters.environment.name }})
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+              SAF_SLUG: ${{ parameters.app.slug }}
+              SAF_ENV_NAME: ${{ parameters.environment.name }}
+              # Two separate if/if pairs: one mapping can't hold two `${{ else }}` keys.
+              ${{ if eq(parameters.action, 'redeploy') }}:
+                SAF_RETAIN_RUN_ID: ${{ parameters.sourceRunId }}
+              ${{ if ne(parameters.action, 'redeploy') }}:
+                SAF_RETAIN_RUN_ID: $(Build.BuildId)
+              ${{ if eq(parameters.environment.kind, 'prod') }}:
+                SAF_RETAIN_DAYS: 365
+              ${{ if ne(parameters.environment.kind, 'prod') }}:
+                SAF_RETAIN_DAYS: 90
+            target:
+              commands: restricted
+              settableVariables: none

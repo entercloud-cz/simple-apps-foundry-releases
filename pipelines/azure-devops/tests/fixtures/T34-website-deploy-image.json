@@ -1,0 +1,11 @@
+{
+  "rule": "T34",
+  "description": "A website's deploy stage downloads an image instead of its content.",
+  "patches": [
+    {
+      "file": "templates/stages/website-deploy.yml",
+      "find": "artifactName: site",
+      "replace": "artifactName: image"
+    }
+  ]
+}

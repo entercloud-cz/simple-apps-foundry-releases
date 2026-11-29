@@ -1,0 +1,11 @@
+{
+  "rule": "T32",
+  "description": "The app block includes a website stage template.",
+  "patches": [
+    {
+      "file": "app-delivery.yml",
+      "find": "      - template: templates/stages/source.yml",
+      "replace": "      - template: templates/stages/website-source.yml"
+    }
+  ]
+}

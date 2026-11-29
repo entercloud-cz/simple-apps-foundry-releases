@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "The website's build job skips platform check.",
+  "patches": [
+    {
+      "file": "templates/stages/website-verify.yml",
+      "find": "scripts/website-check.sh\"",
+      "replace": "scripts/website-build.sh\""
+    }
+  ]
+}

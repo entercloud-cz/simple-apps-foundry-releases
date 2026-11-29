@@ -1,0 +1,11 @@
+{
+  "rule": "T34",
+  "description": "A website's prod promotion doesn't enforce the scan gate.",
+  "patches": [
+    {
+      "file": "templates/stages/website-promote.yml",
+      "find": "scripts/gate.sh\"",
+      "replace": "scripts/retain.sh\""
+    }
+  ]
+}

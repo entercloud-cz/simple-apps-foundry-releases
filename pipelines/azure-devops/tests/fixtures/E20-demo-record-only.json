@@ -1,0 +1,11 @@
+{
+  "rule": "E20",
+  "description": "plan_demo() trusts the record alone: a demo whose resource group an earlier removal deleted would stay up to date and never come back.",
+  "patches": [
+    {
+      "file": "scripts/platform/plan.sh",
+      "find": "    if [ \"$rg_state\" != present ] && [ \"$result_d\" = up-to-date ]; then\n      result_d=\"changed: resource group $rg_d missing\"\n    fi\n",
+      "replace": ""
+    }
+  ]
+}

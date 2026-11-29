@@ -1,0 +1,32 @@
+{
+  "description": "A public website (ADR-0080), deliver: verify, nonprod, then prod promoted by its content hash; no preview stage.",
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "nonprod",
+        "kind": "nonprod",
+        "promoteFrom": ""
+      },
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": "nonprod"
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "verify",
+      "deploy_nonprod",
+      "deploy_prod"
+    ]
+  }
+}

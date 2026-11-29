@@ -1,0 +1,326 @@
+# Stage `verify` of a public website (ADR-0080 sections 8 and 10): build, check and scan its static
+# content WITHOUT Azure credentials (ADR-0006, ADR-0029). The same jobs and trust boundaries as an app's
+# verify stage (verify.yml); no image, no Dockerfile.
+#
+#   prepare (trusted)   validate-run against instance.yaml and apps/{slug}/app.yaml (the kind);
+#                       artifact `platform-inputs` (the platform-owned secret scan allowlist). Never
+#                       checks out the website.
+#   build (UNTRUSTED)   `platform check --strict` with the website rules, then the content: platform.yaml
+#                       website.build none copies website.output as it is; npm runs `npm ci
+#                       --ignore-scripts` and `npm run build`. Packs it as site.tar (plain files and
+#                       folders only). Every step has `target: { commands: restricted, settableVariables:
+#                       none }`. Artifacts `site` and `CodeAnalysisLogs-build`.
+#   scan (trusted)      never runs website code (the checkout is data): extracts site.tar safely,
+#                       `platform pipeline website-manifest` (the content rules, the index and 404
+#                       documents of app.yaml, every file's hash, type and cache class, the content
+#                       hash), Trivy (pinned, its DB by digest, offline): secrets in the content (any
+#                       finding fails) and vulnerable libraries in the repository's lockfiles (the
+#                       instance's scan gate), the `decide` outputs and the release manifest. Artifacts
+#                       `scan` and `release-manifest` (release-manifest.json + site-files.json).
+#
+# Layout in every job: core -> $(Pipeline.Workspace)/s/core, platform-config (self) -> s/config,
+# website -> s/app. Untrusted values reach scripts only through `env:`.
+
+parameters:
+  - name: app
+    type: object
+  - name: environments
+    type: object
+  # Only so that SAF_PARAMS_JSON (convertToJson(parameters)) carries all five parameters of
+  # app-delivery.yml for validate-run; the verify stage runs for action deliver only.
+  - name: action
+    type: string
+    default: deliver
+    values:
+      - deliver
+  - name: targetEnvironment
+    type: string
+    default: none
+  - name: sourceRunId
+    type: number
+    default: 0
+
+stages:
+  - stage: verify
+    displayName: Verify (build, check, scan the website)
+    dependsOn: []
+    isSkippable: false
+    pool:
+      name: Azure Pipelines
+      vmImage: ubuntu-24.04
+    jobs:
+      # ---------------------------------------------------------------------------------------
+      # prepare: trusted. Checks the run's parameters (the kind against app.yaml) and core ref.
+      # ---------------------------------------------------------------------------------------
+      - job: prepare
+        displayName: Prepare (validate run, platform inputs)
+        pool:
+          name: Azure Pipelines
+          vmImage: ubuntu-24.04
+        timeoutInMinutes: 20
+        variables:
+          - name: saf.coreRef
+            value: $[ resources.repositories.core.ref ]
+        steps:
+          - checkout: core
+            path: s/core
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - checkout: self
+            path: s/config
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - template: ../steps/install-tools.yml
+            parameters:
+              tools: [node]
+          - template: ../steps/platform-cli.yml
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/prepare.sh"
+            displayName: Validate run parameters and write platform inputs
+            env:
+              SAF_PARAMS_JSON: ${{ convertToJson(parameters) }}
+              SAF_SLUG: ${{ parameters.app.slug }}
+              RESOURCES_REPOSITORIES_CORE_REF: $(saf.coreRef)
+            target:
+              commands: restricted
+              settableVariables: none
+          - task: PublishPipelineArtifact@1
+            displayName: Publish platform-inputs
+            inputs:
+              targetPath: $(Pipeline.Workspace)/saf-out/platform-inputs
+              artifact: platform-inputs
+              publishLocation: pipeline
+            target:
+              commands: restricted
+              settableVariables: none
+
+      # ---------------------------------------------------------------------------------------
+      # build: UNTRUSTED. The website's build (npm) runs here. No credentials of any kind; every
+      # step restricted. platform-config is checked out for instance.yaml and app.yaml (data only).
+      # ---------------------------------------------------------------------------------------
+      - job: build
+        displayName: Check and build the website (untrusted)
+        dependsOn: prepare
+        pool:
+          name: Azure Pipelines
+          vmImage: ubuntu-24.04
+        timeoutInMinutes: 30
+        steps:
+          - checkout: core
+            path: s/core
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - checkout: self
+            path: s/config
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - checkout: app
+            path: s/app
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - task: DownloadPipelineArtifact@2
+            displayName: Download platform-inputs
+            inputs:
+              buildType: current
+              artifactName: platform-inputs
+              targetPath: $(Pipeline.Workspace)/platform-inputs
+            target:
+              commands: restricted
+              settableVariables: none
+          - template: ../steps/install-tools.yml
+            parameters:
+              tools: [node]
+          - template: ../steps/platform-cli.yml
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-check.sh"
+            displayName: platform check --strict (website rules)
+            target:
+              commands: restricted
+              settableVariables: none
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-build.sh"
+            displayName: Build the website content (site.tar)
+            env:
+              SAF_SLUG: ${{ parameters.app.slug }}
+            target:
+              commands: restricted
+              settableVariables: none
+          - task: PublishPipelineArtifact@1
+            displayName: Publish site
+            inputs:
+              targetPath: $(Pipeline.Workspace)/saf-out/site
+              artifact: site
+              publishLocation: pipeline
+            target:
+              commands: restricted
+              settableVariables: none
+          - task: PublishPipelineArtifact@1
+            displayName: Publish SARIF
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: $(Pipeline.Workspace)/saf-out/CodeAnalysisLogs
+              artifact: CodeAnalysisLogs-build
+              publishLocation: pipeline
+            target:
+              commands: restricted
+              settableVariables: none
+
+      # ---------------------------------------------------------------------------------------
+      # scan: trusted, never runs website code. The website checkout is data only (platform.yaml,
+      # its lockfiles); the content is the build job's site.tar, extracted with links and odd paths
+      # refused.
+      # ---------------------------------------------------------------------------------------
+      - job: scan
+        displayName: Scan and release manifest
+        dependsOn: build
+        pool:
+          name: Azure Pipelines
+          vmImage: ubuntu-24.04
+        timeoutInMinutes: 30
+        variables:
+          - name: saf.appRef
+            value: $[ resources.repositories.app.ref ]
+          - name: saf.appVersion
+            value: $[ resources.repositories.app.version ]
+          - name: saf.coreRef
+            value: $[ resources.repositories.core.ref ]
+        steps:
+          - checkout: core
+            path: s/core
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - checkout: self
+            path: s/config
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - checkout: app
+            path: s/app
+            fetchDepth: 1
+            fetchTags: false
+            submodules: false
+            lfs: false
+            persistCredentials: false
+            target:
+              commands: restricted
+              settableVariables: none
+          - task: DownloadPipelineArtifact@2
+            displayName: Download site
+            inputs:
+              buildType: current
+              artifactName: site
+              targetPath: $(Pipeline.Workspace)/site
+            target:
+              commands: restricted
+              settableVariables: none
+          - template: ../steps/install-tools.yml
+            parameters:
+              tools: [node, trivy, oras]
+          - template: ../steps/platform-cli.yml
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-scan.sh" manifest
+            displayName: Extract the content, check it and hash it (site-files.json)
+            env:
+              SAF_SLUG: ${{ parameters.app.slug }}
+            target:
+              commands: restricted
+              settableVariables: none
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/trivy-db.sh" resolve
+            name: trivydb
+            displayName: Resolve the Trivy DB by digest
+            target:
+              commands: restricted
+              settableVariables:
+                - SAF_TRIVY_DB_LAYER
+          - task: Cache@2
+            displayName: Cache the Trivy DB (keyed by layer digest)
+            inputs:
+              key: '"saf-trivy-db" | "$(SAF_TRIVY_DB_LAYER)"'
+              path: $(Pipeline.Workspace)/saf-cache/trivy-db
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/trivy-db.sh" install
+            displayName: Verify and install the Trivy DB (sha256, max age)
+            target:
+              commands: restricted
+              settableVariables: none
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-scan.sh" scan
+            displayName: Trivy (secrets in the content, libraries in the lockfiles) and scan gate
+            target:
+              commands: restricted
+              settableVariables: none
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/release-manifest.sh" decide
+            name: decide
+            displayName: Decide what deploys (deploy.branches, default branch)
+            env:
+              RESOURCES_REPOSITORIES_APP_REF: $(saf.appRef)
+              SAF_DEFAULT_BRANCH: ${{ parameters.app.defaultBranch }}
+            target:
+              commands: restricted
+              settableVariables:
+                - deployBuildEnvironments
+                - promote
+          - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-scan.sh" release
+            displayName: Release manifest (content hash)
+            env:
+              SAF_SLUG: ${{ parameters.app.slug }}
+              RESOURCES_REPOSITORIES_APP_REF: $(saf.appRef)
+              RESOURCES_REPOSITORIES_APP_VERSION: $(saf.appVersion)
+              RESOURCES_REPOSITORIES_CORE_REF: $(saf.coreRef)
+            target:
+              commands: restricted
+              settableVariables: none
+          - task: PublishPipelineArtifact@1
+            displayName: Publish scan results
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: $(Pipeline.Workspace)/saf-out/scan
+              artifact: scan
+              publishLocation: pipeline
+            target:
+              commands: restricted
+              settableVariables: none
+          - task: PublishPipelineArtifact@1
+            displayName: Publish release manifest
+            inputs:
+              targetPath: $(Pipeline.Workspace)/saf-out/release-manifest
+              artifact: release-manifest
+              publishLocation: pipeline
+            target:
+              commands: restricted
+              settableVariables: none

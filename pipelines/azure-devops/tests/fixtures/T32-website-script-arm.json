@@ -1,0 +1,10 @@
+{
+  "rule": "T32",
+  "description": "A website script deploys through ARM.",
+  "patches": [
+    {
+      "file": "scripts/website-build.sh",
+      "append": "az deployment group show --resource-group rg --name release\n"
+    }
+  ]
+}

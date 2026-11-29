@@ -1,0 +1,31 @@
+{
+  "description": "A website's rollback in its build environment: source, then deploy_nonprod.",
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "nonprod",
+        "kind": "nonprod",
+        "promoteFrom": ""
+      },
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": "nonprod"
+      }
+    ],
+    "action": "redeploy",
+    "targetEnvironment": "nonprod",
+    "sourceRunId": 2874
+  },
+  "expect": {
+    "stages": [
+      "source",
+      "deploy_nonprod"
+    ]
+  }
+}
