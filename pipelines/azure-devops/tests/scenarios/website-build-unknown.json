@@ -1,0 +1,29 @@
+{
+  "description": "A website's build is none or npm.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/main"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website",
+      "build": "yarn"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "errors": [
+      "parameters.app.build must be none or npm"
+    ]
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "description": "kind app is the same as no kind: the app's stages, with the prod preview.",
+  "parameters": {
+    "app": {
+      "slug": "demo",
+      "defaultBranch": "refs/heads/main",
+      "kind": "app"
+    },
+    "environments": [
+      {
+        "name": "nonprod",
+        "kind": "nonprod",
+        "promoteFrom": ""
+      },
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": "nonprod"
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "verify",
+      "deploy_nonprod",
+      "preview_prod",
+      "deploy_prod"
+    ]
+  }
+}

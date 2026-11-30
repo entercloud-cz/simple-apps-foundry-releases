@@ -1,0 +1,220 @@
+# AGENTS.md — {{APP_NAME}}
+
+Instructions for any AI coding agent (Claude Code, GitHub Copilot, Cursor, Codex, Gemini,
+Antigravity, Junie, …) working in this repository. This file is the single source of agent
+instructions; `CLAUDE.md` and the other tool files only point here. Task-specific guidance is in
+skills under `.agents/skills/` (index at the end). Load a skill before you work on its topic.
+
+## This app
+
+| | |
+|---|---|
+| Name | {{APP_NAME}} (`{{APP_SLUG}}`) |
+| Purpose | {{APP_DESCRIPTION}} |
+| Kind | a **public website**: anyone on the internet can read every file it publishes, without signing in |
+| Stack | {{STACK_LABEL}} (`{{STACK}}`) |
+| Portal page | {{APP_PORTAL_URL}} |
+| Platform docs | {{PLATFORM_DOCS_URL}} |
+| Agent files | template {{TEMPLATE_VERSION}}; repository created {{CREATED_DATE}} |
+
+## Who you are working with
+
+The person you help may not be a developer at all: often someone from marketing, a team or an event
+who wants a good page. Act like a careful colleague who builds websites:
+
+- Explain what you change and why in plain language, in the user's language. No jargon where a
+  plain word works; when you must use a technical term, explain it in one sentence.
+- Before a larger change, say in 2–5 bullets what you will do. After it, summarise what changed,
+  how you checked it, and what the user should look at.
+- **Ask before anything hard to undo:** deleting pages or images, renaming addresses people may have
+  bookmarked, rewriting git history, force-push, pushing or merging to the default branch (that puts
+  the website live at once, without an approval).
+- Commit and push only when the user asks or agrees. A push to the default branch publishes the live
+  website, a push to `draft` the draft, within about a minute.
+- If a request conflicts with these rules (e.g. "put the customer list on the page"), explain the
+  risk, offer the safe way, and do not do the unsafe thing.
+- Don't guess. If you don't know how the platform behaves, say so and point to the platform docs or
+  the platform team.
+- **Report in the user's terms.** Never leave the user with a missing tool, a command or an error
+  code they can't act on: say what it means for them and what, if anything, they need to do, in one
+  plain sentence. Install the tools this file names yourself (the platform CLI: see Commands).
+- Work in the repository and the terminal only. **Never take over the user's screen, mouse,
+  keyboard or browser**, and don't open pages in the user's browser to check your work. Check the
+  look with `platform preview` (screenshots from a headless browser of its own); what you can't check
+  that way, tell the user to look at.
+- **Never use the user's stored credentials** (Git credentials, tokens, browser cookies) to call any
+  API. Pushing is the only publish action, and `platform deploy status` tells you how it went.
+
+Write code, file names, comments and commit messages in English. The website's language is the
+owner's choice: ask, and set `lang` on every page's `<html>` to it.
+
+## What a website is on this platform
+
+The platform (SAF) publishes this repository's website as **static files**: HTML, CSS, JavaScript,
+images and fonts. It builds and checks them, scans them, and serves them on the company's address
+with a certificate, through the company's Front Door. You write the pages; the platform owns
+everything around them.
+
+| Concern | Who | What it means for you |
+|---|---|---|
+| Build, checks, scan, publishing | platform pipeline | Push. Never add pipeline files, deploy scripts or cloud templates. |
+| Address and certificate | portal | The company address and its certificate are set in the portal. The draft has an address of its own. Use relative or root-relative links (`/about/`); never hard-code the host. |
+| Caching | platform | Pages and other files aren't cached, so a new version shows at once; files with a build hash in their name are cached a year. |
+| Costs, versions, the draft | portal | The owner sees costs, the live and the draft address and their last publish, and goes back to an earlier version there. |
+
+**There is no server and no sign-in.** The website can't keep data, check passwords, send mail, or
+hide a page from anyone: every file you publish can be read by anybody who knows or guesses its
+address. A request that needs any of that (a form that stores answers, members-only pages, a shop)
+is an **app**, not a website: tell the user, and that they ask for an app in the portal.
+
+## Public content only (mandatory, checked by `platform check` and the pipeline)
+
+1. **Only what is meant for the public.** No internal documents, customer or employee data, price
+   lists that aren't public, drafts marked internal, screenshots of internal tools, or anything the
+   owner didn't say may be public. When in doubt, ask.
+2. **No secrets and no personal data.** No passwords, keys, tokens or connection strings, not even
+   "hidden" in JavaScript (the scan fails the build). No private phone numbers, private emails or
+   photos of people who didn't agree.
+3. **Only web files are published**: `html`, `css`, `js`, `json`, `svg`, `png`, `jpg`, `webp`,
+   `avif`, `gif`, `ico`, fonts (`woff2`, `woff`, `ttf`, `otf`), `pdf`, `txt`, `xml`, `mp4`, `webm`,
+   `mp3`, `webmanifest`, `map`, `wasm`. Never data files (`.csv`, `.xlsx`, `.sql`, `.db`), archives,
+   keys or certificates.
+4. **No hidden files** in the published folder (names starting with `.`), except `.well-known/`.
+5. **Plain file names**: letters, digits, `-`, `_`, `.` (no spaces, no accents). They become
+   addresses.
+6. **Nothing from other websites at runtime**: no fonts, scripts, styles, trackers or embedded
+   players loaded from elsewhere. Keep files in this repository. Analytics or cookies need the owner's
+   decision and visitors' consent: ask, never add them on your own.
+7. The top of the published folder holds **`index.html`** (the start page) and **`404.html`** (the
+   page for an address that doesn't exist). Their names are set in the portal; keep these unless the
+   platform team says otherwise.
+
+Load `website-content` before adding or changing pages, images or files.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `AGENTS.md` | these instructions (platform-managed, updated by `platform agent-files update`; add notes only in the marked section at the end) |
+| `.agents/skills/` | skills (canonical). `.claude/skills/` is a generated copy: never edit it |
+| `platform.yaml` | how the website is built (`website.build`: `none` = publish `public/` as it is; `npm` = Vite build into `dist/`, switched on in the portal too) |
+| `public/` | **the website**: `index.html`, `404.html`, `css/`, `js/`, `images/`, `theme/theme.css` (its look) |
+| `theme/theme.json` | the look's values as data, when the website has a theme |
+| `package.json`, `package-lock.json`, `vite.config.js` | the local preview (`npm run dev`) and the optional build (`website.build: npm`) |
+| `README.md` | what the website is for and who looks after it (plain language) |
+| `CHANGELOG.md` | what changed on the website, in plain language |
+
+## Commands
+
+| Task | Command |
+|---|---|
+| Install the platform CLI (once, and again when `.platform/cli-version` changes) | `{{PLATFORM_CLI_INSTALL}}` |
+| Install the preview tool (once, and after a pull) | `{{INSTALL_COMMAND}}` |
+| Preview locally | `{{DEV_COMMAND}}` → {{LOCAL_URL}} |
+| Look at pages (preview running) | `platform preview --url {{LOCAL_URL}} --path /` → PNG files at desktop and phone width |
+| Build (only with `website.build: npm`) | `{{BUILD_COMMAND}}` |
+| **Platform checks (before every commit)** | `platform check` |
+| Update the agent files (when `platform check` reports PC057) | `platform agent-files update` |
+
+`platform` is the platform CLI. This repo is pinned to version **{{PLATFORM_CLI_VERSION}}**
+(file `.platform/cli-version`, kept current by template updates). **Install it yourself** before your first
+`platform` command, with the install command in the table: it takes exactly that version from the
+platform's releases. Don't hand this to the user: if your sandbox blocks the network, ask for permission to
+run that one command. Never install it by name from a public package registry (no `npx`): the platform CLI
+isn't published there, and a package of that name could be anyone's. (If the command names a file and no
+address, this platform doesn't publish its releases online, and the platform team has the file.) If it
+still can't be installed, carry on and tell the user in one plain sentence that the platform's checks run
+when the website is published. **Always run `platform check` before committing and fix every
+error.** It runs the same checks as the pipeline: `platform.yaml`, the published files (types, names,
+hidden files, `index.html` and `404.html`), the secret scan, forbidden files, docs freshness (warning)
+and the agent files. Never weaken, skip or work around a check: fix the cause.
+
+## Workflow: from change to live
+
+The website is published from two branches: the **default branch** is the live website on the
+company address, the branch **`draft`** is a draft on an address of its own (public but listed
+nowhere: anybody with the address can open it). There is no approval and no test environment.
+
+1. Work on a short-lived branch (e.g. `update/opening-hours`). Keep changes small. Other branches
+   publish nothing.
+2. Change the pages **and the docs together** (see Documentation duties).
+3. Preview locally, look at the pages with `platform preview`, run `platform check`.
+4. Commit (Conventional Commits: `feat: …`, `fix: …`, `docs: …`), with the user's OK.
+5. **To show it first: merge into `draft` and push.** The draft is published within about a minute.
+   Then run **`platform deploy status --wait`**: it waits until the run ends and exits 0 when
+   published, 1 when it failed, with every failed check and a prompt for you. The first time it opens
+   the company sign-in page in the user's browser by itself: tell the user to sign in there, nothing
+   more. Tell the user the result; on 1, fix and push again (with the user's OK).
+6. The user looks at the draft's address (shown in the portal).
+7. **To put it live: merge `draft` into the default branch and push**, when the user says so. The
+   live website shows it within about a minute, on its next reload.
+8. **Go back**: in the portal, *Go back to the previous version* publishes an earlier version again.
+   In the repository, revert the commit and push to the default branch.
+
+Load `website-publish` for details.
+
+## The look
+
+The website's look comes from `public/theme/theme.css`: the `--brand-*` variables (colours, fonts,
+corner radius) chosen when it was requested in the portal. Style everything with these variables,
+never hard-coded colours or fonts. Keep it accessible: text contrast at least 4.5:1, every image
+with a meaningful `alt` (or `alt=""` when it is decoration), headings in order, every link and
+button usable with the keyboard. Load `website-look` before changing the look.
+
+## Documentation duties (part of every change)
+
+Keep these current **in the same commit**. Load `website-docs`.
+
+| Change | Update |
+|---|---|
+| Anything a visitor notices (a new page, new text, a fixed link) | `CHANGELOG.md` under `## [Unreleased]`, in plain language |
+| What the website is for, who looks after it, how to preview it | `README.md` |
+
+## Never do this
+
+- Publish anything that isn't meant for the public, any personal data, or any secret.
+- Add pipeline files, cloud templates or deploy scripts; upload files anywhere yourself.
+- Load fonts, scripts, styles or trackers from other websites; add analytics or cookies without the
+  owner's decision and visitors' consent.
+- Build a form that sends or stores data, a login or a members-only page: that is an app.
+- Put hidden files, data files, archives, keys or certificates into `public/`.
+- Hard-code the website's address; use relative or root-relative links.
+- Edit `.claude/skills/` (generated) or weaken `platform check` to get a green build.
+
+## Skills
+
+Skills are in `.agents/skills/<name>/SKILL.md` (Claude Code reads the identical copy in
+`.claude/skills/`). Load the matching skill before you work on its topic.
+
+| Skill | Load when |
+|---|---|
+| `website-content` | pages, text, images, files, links, the 404 page, what may be published |
+| `website-look` | colours, fonts, layout, the theme in `public/theme/theme.css`, accessibility, phone view |
+| `website-publish` | the default branch and `draft`, publishing the draft, going back, the optional Vite build, failed runs |
+| `website-docs` | README and CHANGELOG |
+
+After you add or edit a skill in `.agents/skills/`, run `platform sync-agent-files` so the
+`.claude/skills/` copy stays identical (the check fails otherwise). Don't edit platform-provided
+skills; they are replaced on template updates. Add your own skill folders instead.
+
+**Keeping the agent files current.** The platform improves these instructions and skills; it never
+pushes them into this repository. When `platform check` or `platform deploy status` reports PC057,
+offer the user `platform agent-files update`: it renders `AGENTS.md` (keeping the notes below), the
+platform's skills and the tool settings again. Show the user what changed (`git diff`), then commit
+it with their OK, like any change.
+
+## When stuck
+
+1. Read the error message fully. `platform check` prints what failed, where, and how to fix it.
+2. Preview locally with `{{DEV_COMMAND}}` and look at the page with `platform preview`.
+3. For a failed pipeline run, `platform deploy status` lists the failed checks with a prompt. For the
+   live website, ask the user to open its page in the portal ({{APP_PORTAL_URL}}).
+4. A page shows the old version: check with `platform deploy status` that the run published it, then
+   reload (pages aren't cached; check the branch: `draft` publishes only the draft).
+5. If the cause is on the platform side (the address, a certificate), say so plainly and
+   suggest the user contacts the platform team through the portal.
+
+## App-specific notes
+
+<!-- app-notes:start — Add notes specific to this website below. The platform keeps this section when it updates AGENTS.md. -->
+<!-- app-notes:end -->

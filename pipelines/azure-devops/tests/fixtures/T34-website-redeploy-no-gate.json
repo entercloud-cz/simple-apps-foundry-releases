@@ -1,0 +1,11 @@
+{
+  "rule": "T34",
+  "description": "A website's redeploy skips the scan gate of the earlier run.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "scripts/website-publish.sh\" gate\n",
+      "replace": "scripts/website-publish.sh\" release\n"
+    }
+  ]
+}

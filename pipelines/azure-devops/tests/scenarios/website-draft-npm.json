@@ -1,0 +1,29 @@
+{
+  "description": "A push to the branch draft of a website that builds with npm: draft_prod with the build job and the publish job.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/draft"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website",
+      "build": "npm"
+    },
+    "environments": [
+      {
+        "name": "site",
+        "kind": "nonprod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "draft_site"
+    ]
+  }
+}

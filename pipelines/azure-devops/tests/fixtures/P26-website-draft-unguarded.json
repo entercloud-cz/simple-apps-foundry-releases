@@ -1,0 +1,11 @@
+{
+  "rule": "P26",
+  "description": "Provisioning turns static website on for a draft account it didn't take from naming.",
+  "patches": [
+    {
+      "file": "scripts/provisioning/azure.sh",
+      "find": "  draft=\"$(prov_name \"$PROV_DIR/names-website.json\" websiteDraftStorageAccount)\"\n",
+      "replace": "  draft=\"$(jq -r '.draftStorageAccountName.value // \"\"' \"$lz_outputs\")\"\n"
+    }
+  ]
+}

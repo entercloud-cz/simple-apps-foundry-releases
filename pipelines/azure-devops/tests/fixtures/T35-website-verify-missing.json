@@ -1,0 +1,11 @@
+{
+  "rule": "T35",
+  "description": "website-deploy.sh uploads without checking the content against site-files.json first.",
+  "patches": [
+    {
+      "file": "scripts/website-deploy.sh",
+      "find": "saf_cli pipeline website-verify ",
+      "replace": "saf_cli pipeline website-manifest "
+    }
+  ]
+}

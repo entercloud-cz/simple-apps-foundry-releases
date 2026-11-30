@@ -1,0 +1,28 @@
+{
+  "description": "A public website (ADR-0080, amended 2026-11-29), a push to its default branch: ONE stage deploy_prod with ONE job, the trusted publish job (build none).",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/main"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "deploy_prod"
+    ]
+  }
+}

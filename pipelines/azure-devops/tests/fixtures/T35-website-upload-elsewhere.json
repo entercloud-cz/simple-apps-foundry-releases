@@ -1,0 +1,11 @@
+{
+  "rule": "T35",
+  "description": "website-deploy.sh uploads the content to another container than $web.",
+  "patches": [
+    {
+      "file": "scripts/website-deploy.sh",
+      "find": "--destination \"$web\"",
+      "replace": "--destination \"$marker_container\""
+    }
+  ]
+}

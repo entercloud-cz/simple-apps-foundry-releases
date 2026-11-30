@@ -1,0 +1,29 @@
+{
+  "description": "A website that builds with npm, a push to its default branch: stage deploy_prod with the untrusted build job, then the publish job.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/main"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website",
+      "build": "npm"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "deploy_prod"
+    ]
+  }
+}
