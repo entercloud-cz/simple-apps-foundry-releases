@@ -1,0 +1,11 @@
+{
+  "rule": "T20",
+  "description": "A website's stage cancels waiting runs (runLatest), so a draft push could cancel a live publish.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "    lockBehavior: sequential",
+      "replace": "    lockBehavior: runLatest"
+    }
+  ]
+}

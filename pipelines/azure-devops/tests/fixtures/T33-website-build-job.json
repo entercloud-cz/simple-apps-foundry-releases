@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "A website's stage gets a build job again, before the publish job.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "      - deployment: release\n",
+      "replace": "      - job: build\n        displayName: Build the website\n        pool:\n          name: Azure Pipelines\n          vmImage: ubuntu-24.04\n        steps:\n          - checkout: none\n      - deployment: release\n"
+    }
+  ]
+}

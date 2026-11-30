@@ -1,0 +1,29 @@
+{
+  "description": "The portal's go back for a website: ONE job in deploy_prod republishes run 2874's content, whatever branch queued the run.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/release"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website",
+      "build": "npm"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "redeploy",
+    "targetEnvironment": "prod",
+    "sourceRunId": 2874
+  },
+  "expect": {
+    "stages": [
+      "deploy_prod"
+    ]
+  }
+}
