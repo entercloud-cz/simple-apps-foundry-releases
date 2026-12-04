@@ -1,0 +1,11 @@
+{
+  "rule": "W15",
+  "description": "A job of core's workflow that runs whatever the releases repository's tag holds, not the commit the run's OIDC token names.",
+  "patches": [
+    {
+      "file": ".github/workflows/saf-platform.yml",
+      "find": "[ \"$(git -C \"$core\" rev-parse 'FETCH_HEAD^{commit}')\" = \"$SAF_CORE_SHA\" ] || fail",
+      "replace": "true || fail"
+    }
+  ]
+}

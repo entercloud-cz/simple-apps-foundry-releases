@@ -1,0 +1,12 @@
+{
+  "organization": "https://github.com/contoso",
+  "organizationId": 100000001,
+  "config": {
+    "repository": {
+      "id": 200000002,
+      "name": "contoso-platform-config",
+      "defaultBranch": "main",
+      "visibility": "private"
+    }
+  }
+}

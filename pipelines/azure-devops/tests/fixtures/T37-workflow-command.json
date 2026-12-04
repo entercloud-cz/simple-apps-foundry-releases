@@ -1,0 +1,11 @@
+{
+  "rule": "T37",
+  "description": "A script writes a GitHub workflow command itself.",
+  "patches": [
+    {
+      "file": "scripts/java-archives.sh",
+      "find": "  saf_ci_variable SAF_SCAN_JAVA true",
+      "replace": "  echo \"::notice::Java archives found\"\n  saf_ci_variable SAF_SCAN_JAVA true"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "rule": "T34",
+  "description": "The draft stage uploads to the live account.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "                    ${{ if eq(parameters.stage, 'draft') }}:\n                      SAF_TARGET: draft\n                    ${{ if ne(parameters.stage, 'draft') }}:\n                      SAF_TARGET: live\n                  target:",
+      "replace": "                    SAF_TARGET: live\n                  target:"
+    }
+  ]
+}

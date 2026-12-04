@@ -1,0 +1,11 @@
+{
+  "rule": "W01",
+  "description": "A duplicate key: the later one would silently win.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout",
+      "replace": "    runs-on: ubuntu-24.04\n    runs-on: self-hosted\n    timeout-minutes: 60\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout"
+    }
+  ]
+}

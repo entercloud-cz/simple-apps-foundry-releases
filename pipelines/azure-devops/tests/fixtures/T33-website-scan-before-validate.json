@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "The publish job scans before it validates the run.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "scripts/website-publish.sh\" validate\n",
+      "replace": "scripts/website-publish.sh\" scan\n"
+    }
+  ]
+}

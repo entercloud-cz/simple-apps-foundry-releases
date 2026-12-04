@@ -1,0 +1,67 @@
+# The validation of a pull request into a GitHub instance's platform-config (ADR-0081 section 8, US16.09): the action
+# that the instance's .github/workflows/validation.yml (written by `platform generate`) calls at core's release tag:
+#
+#   jobs:
+#     validation:
+#       ...
+#       steps:
+#         - uses: actions/checkout@<sha>        # the pull request's merge commit into s/config, depth 2
+#         - uses: <org>/<prefix>-core/pipelines/github/actions/validation@<coreVersion>
+#
+# The twin of pipelines/azure-devops/platform-validation.yml, running the same script with the same checks
+# (scripts/platform-validation.sh): instance.yaml, every apps/*/app.yaml against the target branch (HEAD^1), the
+# archive of deleted apps, the Entra effect of each changed app (ADR-0051: with approvals.entraChanges pullRequest the
+# reviewers approve it with the pull request) and `platform generate --check`. Its job is the required check
+# `validation` of the default branch's ruleset ({prefix}-platform-config).
+#
+# An action, not a reusable workflow: a reusable workflow gets no copy of its own repository, and the run's
+# GITHUB_TOKEN reaches only platform-config, so it couldn't read core's scripts without a credential. GitHub
+# downloads an action's whole repository at its ref (the instance's core allows the organisation's repositories to
+# use it, GH-3), so core at the release tag comes with it. Validation signs in nowhere, so it needs no reusable
+# workflow's job_workflow_ref either. TODO(verify) GH-19: the action's repository at its ref on the runner.
+#
+# Rules (pipelines/github/tests/check-workflows.py, W14 and the step rules): a composite action with no inputs; no
+# secret, no token, no sign-in; no expression in `run:` text (values only through `env:`); no write to $GITHUB_ENV or
+# $GITHUB_PATH; tools only from tools/tools.json through install-tool.sh; the CLI built from this core.
+name: SAF platform-config validation
+description: Validates a pull request into platform-config (instance.yaml, apps/*/app.yaml, the generated files), without credentials.
+runs:
+  using: composite
+  steps:
+    - name: Core at this release
+      shell: bash
+      env:
+        SAF_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        # This action's repository at the ref the workflow named: core at the instance's release tag.
+        core="$(cd "$SAF_ACTION_PATH/../../../.." && pwd)"
+        [ -f "$core/pipelines/azure-devops/scripts/lib.sh" ] && [ -f "$core/tools/platform-cli/package.json" ] || {
+          printf '%s\n' "the action's repository is not core (no pipelines/azure-devops/scripts/lib.sh)" >&2
+          exit 1
+        }
+        [ -f "$GITHUB_WORKSPACE/s/config/instance.yaml" ] || {
+          printf '%s\n' "no platform-config checkout at s/config: the workflow checks it out first" >&2
+          exit 1
+        }
+        [ ! -e "$GITHUB_WORKSPACE/s/core" ] || {
+          printf '%s\n' "s/core exists already" >&2
+          exit 1
+        }
+        cp -R "$core" "$GITHUB_WORKSPACE/s/core"
+    - name: Install the pinned tools
+      shell: bash
+      run: bash "$GITHUB_WORKSPACE/s/core/pipelines/azure-devops/scripts/install-tool.sh" node
+    - name: Build the platform CLI from this core
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PATH="$RUNNER_TOOL_CACHE/saf/bin:$PATH"
+        cd "$GITHUB_WORKSPACE/s/core/tools/platform-cli"
+        node --version
+        npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+        npm run build
+        node dist/src/cli.js --version
+    - name: Validate instance.yaml, apps/*/app.yaml and the generated files
+      shell: bash
+      run: bash "$GITHUB_WORKSPACE/s/core/pipelines/azure-devops/scripts/platform-validation.sh"

@@ -1,0 +1,11 @@
+{
+  "rule": "W02",
+  "description": "workflow_run starts with write rights after an untrusted run.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "on:\n  workflow_call:\n",
+      "replace": "on:\n  workflow_run:\n    workflows: [build]\n  workflow_call:\n"
+    }
+  ]
+}

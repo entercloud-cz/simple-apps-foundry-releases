@@ -1,0 +1,11 @@
+{
+  "rule": "W06",
+  "description": "The untrusted build job sets no outputs: they would reach a trusted job's expressions.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "  build:\n    runs-on: ubuntu-24.04\n",
+      "replace": "  build:\n    outputs:\n      tag: ${{ steps.b.outputs.tag }}\n    runs-on: ubuntu-24.04\n"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "rule": "T37",
+  "description": "A script masks a secret with its own logging command instead of saf_ci_mask: on GitHub it would print the token.",
+  "patches": [
+    {
+      "file": "scripts/deploy.sh",
+      "find": "  saf_ci_mask \"$token\"\n",
+      "replace": "  echo \"##vso[task.setsecret]$token\"\n"
+    }
+  ]
+}

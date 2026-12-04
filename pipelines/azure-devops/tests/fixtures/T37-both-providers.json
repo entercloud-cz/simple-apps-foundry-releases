@@ -1,0 +1,11 @@
+{
+  "rule": "T37",
+  "description": "The shim refuses TF_BUILD and GITHUB_ACTIONS together: a variable pretending to be GitHub would turn masks into clear text on Azure DevOps.",
+  "patches": [
+    {
+      "file": "scripts/ci.sh",
+      "find": "  if [ -n \"${TF_BUILD:-}\" ] && [ -n \"${GITHUB_ACTIONS:-}\" ]; then\n    printf '%s\\n' \"TF_BUILD and GITHUB_ACTIONS are both set; refusing to run (a variable must not set either)\" >&2\n    return 1\n  fi\n",
+      "replace": ""
+    }
+  ]
+}

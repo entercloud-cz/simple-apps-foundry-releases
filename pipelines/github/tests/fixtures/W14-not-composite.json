@@ -1,0 +1,11 @@
+{
+  "rule": "W14",
+  "description": "Core's action runs only as a composite action, whose steps the step rules can read.",
+  "patches": [
+    {
+      "file": "actions/validation/action.yml",
+      "find": "using: composite",
+      "replace": "using: node20"
+    }
+  ]
+}

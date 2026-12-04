@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "The website's publish job skips platform check.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "                  - bash: bash \"$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-check.sh\"\n                    displayName: platform check --strict (website rules)\n                    env:\n                      SAF_SLUG: ${{ parameters.app.slug }}\n                    target:\n                      commands: restricted\n",
+      "replace": ""
+    }
+  ]
+}
