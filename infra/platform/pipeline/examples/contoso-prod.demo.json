@@ -1,0 +1,21 @@
+{
+  "enabled": true,
+  "prefix": "contoso",
+  "environmentName": "prod",
+  "location": "westeurope",
+  "tenantId": "00000000-0000-0000-0000-000000000001",
+  "demoImageDigest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "demoClientId": "00000000-0000-0000-0000-00000000e201",
+  "vaultGeneration": 0,
+  "easyAuthSecretExists": true,
+  "frontDoor": {
+    "hostName": "demo.contoso.com",
+    "dnsZoneId": "",
+    "backendIpRanges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24"
+    ]
+  },
+  "managedBy": "SAF",
+  "tags": {}
+}

@@ -1,0 +1,11 @@
+{
+  "rule": "W05",
+  "description": "Only the deploy, preview and report jobs sign in to Azure.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "    timeout-minutes: 60\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/download-artifact",
+      "replace": "    timeout-minutes: 60\n    environment: nonprod\n    permissions:\n      contents: read\n      id-token: write\n    steps:\n      - uses: actions/download-artifact"
+    }
+  ]
+}

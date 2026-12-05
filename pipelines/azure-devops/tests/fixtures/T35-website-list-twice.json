@@ -1,0 +1,11 @@
+{
+  "rule": "T35",
+  "description": "website-deploy.sh lists $web once per file (calls per run grow with the website).",
+  "patches": [
+    {
+      "file": "scripts/website-deploy.sh",
+      "find": "while IFS= read -r name; do\n  [ -n \"$name\" ] || continue\n",
+      "replace": "while IFS= read -r name; do\n  [ -n \"$name\" ] || continue\n  az storage blob list --account-name \"$account\" --auth-mode login --container-name \"$web\" --prefix \"$name\" --output none\n"
+    }
+  ]
+}

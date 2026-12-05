@@ -1,0 +1,11 @@
+{
+  "rule": "T30",
+  "description": "A website's draft publish doesn't end with the deploy event, so the portal never hears of a failed draft.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "                  - template: ../steps/deploy-event.yml\n                    parameters:\n                      app: ${{ parameters.app }}\n                      environment: ${{ parameters.environment }}\n",
+      "replace": ""
+    }
+  ]
+}

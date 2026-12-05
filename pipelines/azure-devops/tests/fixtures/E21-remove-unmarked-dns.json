@@ -1,0 +1,11 @@
+{
+  "rule": "E21",
+  "description": "plat_demo_remove() deletes the DNS record sets without checking the demo's mark, so a record someone else wrote at that name would go.",
+  "patches": [
+    {
+      "file": "scripts/platform/plat-lib.sh",
+      "find": "    if [ \"$owner\" != ours ]; then\n",
+      "replace": "    if false; then\n"
+    }
+  ]
+}
