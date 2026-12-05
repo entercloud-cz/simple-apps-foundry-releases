@@ -1,0 +1,11 @@
+{
+  "rule": "T31",
+  "description": "saf_warn prints a warning, nothing else.",
+  "patches": [
+    {
+      "file": "scripts/lib.sh",
+      "find": "  saf_ci_warning \"$*\"\n",
+      "replace": "  saf_ci_warning \"$*\"\n  saf_ci_error \"$*\"\n"
+    }
+  ]
+}

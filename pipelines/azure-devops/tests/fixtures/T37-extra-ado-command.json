@@ -1,0 +1,11 @@
+{
+  "rule": "T37",
+  "description": "The shim writes no other Azure DevOps command, such as task.prependpath.",
+  "patches": [
+    {
+      "file": "scripts/ci.sh",
+      "find": "    azure-devops) printf '##vso[task.uploadsummary]%s\\n' \"$1\" ;;\n",
+      "replace": "    azure-devops) printf '##vso[task.uploadsummary]%s\\n' \"$1\"; printf '##vso[task.prependpath]%s\\n' \"$1\" ;;\n"
+    }
+  ]
+}

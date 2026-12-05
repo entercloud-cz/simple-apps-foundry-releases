@@ -1,0 +1,11 @@
+{
+  "rule": "E20",
+  "description": "The plan plans the hosted demo only in the portal host: a demo in another environment (demo.environment) would never be deployed, and one moved away from the host never removed.",
+  "patches": [
+    {
+      "file": "scripts/platform/plan.sh",
+      "find": "demo_changed=false\nplan_demo\n",
+      "replace": "demo_changed=false\nif [ \"$env_name\" = \"$SAF_HOST_ENVIRONMENT\" ]; then\n  plan_demo\nfi\n"
+    }
+  ]
+}

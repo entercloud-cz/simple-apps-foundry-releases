@@ -1,0 +1,16 @@
+{
+  "rule": "T37",
+  "description": "prov-lib.sh sources ci.sh before its environment guard, which reports through it.",
+  "patches": [
+    {
+      "file": "scripts/provisioning/prov-lib.sh",
+      "find": "# The CI shim first: the guard below reports through it (saf_ci_error).\n# shellcheck source=../ci.sh\nsource \"$(dirname \"${BASH_SOURCE[0]}\")/../ci.sh\"\nsaf_ci_detect || exit 1\n",
+      "replace": ""
+    },
+    {
+      "file": "scripts/provisioning/prov-lib.sh",
+      "find": "prov_env_guard\n\n# shellcheck source=../lib.sh\n",
+      "replace": "prov_env_guard\n# shellcheck source=../ci.sh\nsource \"$(dirname \"${BASH_SOURCE[0]}\")/../ci.sh\"\nsaf_ci_detect || exit 1\n\n# shellcheck source=../lib.sh\n"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "rule": "T32",
+  "description": "Another branch fails compilation again: Azure DevOps then drops the repository trigger silently, so no push publishes (WEB-11).",
+  "patches": [
+    {
+      "file": "templates/stages/website-publish.yml",
+      "find": "      - stage: refuse_${{ env.name }}\n",
+      "replace": "      - 'SAF template error: a website publishes only its default branch and draft': fail\n      - stage: refuse_${{ env.name }}\n"
+    }
+  ]
+}

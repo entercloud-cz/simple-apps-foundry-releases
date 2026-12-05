@@ -1,0 +1,11 @@
+{
+  "rule": "T35",
+  "description": "website-deploy.sh sends the draft to the live account.",
+  "patches": [
+    {
+      "file": "scripts/website-deploy.sh",
+      "find": "draft) account_output=websiteDraftStorageAccount;",
+      "replace": "draft) account_output=websiteStorageAccount;"
+    }
+  ]
+}

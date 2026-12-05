@@ -1,0 +1,11 @@
+{
+  "rule": "W03",
+  "description": "No job writes the repository.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "    environment: nonprod\n    permissions:\n      contents: read\n",
+      "replace": "    environment: nonprod\n    permissions:\n      contents: write\n"
+    }
+  ]
+}

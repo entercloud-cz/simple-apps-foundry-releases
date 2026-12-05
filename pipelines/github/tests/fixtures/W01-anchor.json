@@ -1,0 +1,11 @@
+{
+  "rule": "W01",
+  "description": "YAML anchors hide what a job really gets.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout",
+      "replace": "    permissions: &read\n      contents: read\n    steps:\n      - uses: actions/checkout"
+    }
+  ]
+}

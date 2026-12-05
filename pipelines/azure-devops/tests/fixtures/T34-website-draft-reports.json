@@ -1,0 +1,11 @@
+{
+  "rule": "T34",
+  "description": "A draft publish takes the live website's retention lease.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "                - ${{ if ne(parameters.stage, 'draft') }}:\n                  # Retention lease",
+      "replace": "                - ${{ if eq(parameters.action, parameters.action) }}:\n                  # Retention lease"
+    }
+  ]
+}
