@@ -1,0 +1,11 @@
+{
+  "rule": "W11",
+  "description": "Only GitHub-hosted runners with a pinned image.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "  scan:\n    needs: build\n    runs-on: ubuntu-24.04\n",
+      "replace": "  scan:\n    needs: build\n    runs-on: ubuntu-latest\n"
+    }
+  ]
+}

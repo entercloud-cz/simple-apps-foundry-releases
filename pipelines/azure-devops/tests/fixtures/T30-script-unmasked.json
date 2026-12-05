@@ -1,0 +1,11 @@
+{
+  "rule": "T30",
+  "description": "The token must be masked (saf_ci_mask) before it is used.",
+  "patches": [
+    {
+      "file": "scripts/report.sh",
+      "find": "saf_ci_mask \"$token\"\n",
+      "replace": ""
+    }
+  ]
+}

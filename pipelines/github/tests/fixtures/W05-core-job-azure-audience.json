@@ -1,0 +1,11 @@
+{
+  "rule": "W05",
+  "description": "The job core asking for a token Azure accepts: it has no environment, but it must never hold one.",
+  "patches": [
+    {
+      "file": ".github/workflows/saf-platform.yml",
+      "find": "&audience=saf-core",
+      "replace": "&audience=api://AzureADTokenExchange"
+    }
+  ]
+}

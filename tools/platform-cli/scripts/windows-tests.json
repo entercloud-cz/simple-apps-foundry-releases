@@ -1,0 +1,47 @@
+{
+  "about": "The CLI's test files that the Windows job of core CI does NOT run (US16.28 criterion 3), each group with its reason. Every other file in test/ runs on Windows: a new test file runs there by default, and a file that can't says so here. test/windows-tests.test.ts checks that the files exist and that every group has a reason. Single tests that can't run on Windows skip themselves in the file (test/helpers.ts: NEEDS_SCRIPT_BINARIES, test/symlinks.ts: NEEDS_SYMLINKS). `node scripts/run-tests.mjs --windows` runs the rest.",
+  "notOnWindows": [
+    {
+      "reason": "An operator's command, not an app developer's: the Azure DevOps and GitHub objects of an instance and of an app are made by the onboarding and the provisioning pipeline, which run on Linux. Each case starts the CLI, about a second on Windows, so the group is minutes of billed time.",
+      "files": ["ado-bootstrap", "ado-pull-request", "ado-remove", "ado", "github-apps", "github-bootstrap", "github-pull-request", "instance-github", "instance", "onboarding", "environment"]
+    },
+    {
+      "reason": "The helpers of the delivery, provisioning and platform pipelines and of platform-config's generated files: they run on the pipelines' Linux agents (bash scripts call them), never on a developer's computer. Each case starts the CLI, about a second on Windows.",
+      "files": [
+        "decommission",
+        "deleted-archive",
+        "generate-github",
+        "generate-inputs",
+        "pipeline-deploy-error",
+        "pipeline-instance",
+        "pipeline-manifest",
+        "pipeline-oci",
+        "pipeline-release",
+        "pipeline-scan",
+        "pipeline-source",
+        "pipeline-website",
+        "provisioning-app-groups",
+        "provisioning-dbinit",
+        "provisioning-decommission",
+        "provisioning-easyauth-delete",
+        "provisioning-easyauth",
+        "provisioning-entra-delete",
+        "provisioning-entra-effect",
+        "provisioning-entra-reconcile",
+        "provisioning-failure-code",
+        "provisioning-inputs-guard",
+        "provisioning-plan-facts",
+        "provisioning-registry-purge",
+        "provisioning-rotation",
+        "provisioning-run",
+        "provisioning-units",
+        "provisioning-website",
+        "provisioning"
+      ]
+    },
+    {
+      "reason": "The hosted demo's instance settings (ADR-0079): the demo runs in the portal image, not on a developer's computer.",
+      "files": ["demo"]
+    }
+  ]
+}

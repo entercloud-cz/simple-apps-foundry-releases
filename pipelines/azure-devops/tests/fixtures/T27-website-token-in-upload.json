@@ -1,0 +1,11 @@
+{
+  "rule": "T27",
+  "description": "A website's upload step (AzureCLI@2) gets the job token too.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "                    SAF_ACTION: ${{ parameters.action }}\n                    SAF_SERVICE_CONNECTION:",
+      "replace": "                    SAF_ACTION: ${{ parameters.action }}\n                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)\n                    SAF_SERVICE_CONNECTION:"
+    }
+  ]
+}

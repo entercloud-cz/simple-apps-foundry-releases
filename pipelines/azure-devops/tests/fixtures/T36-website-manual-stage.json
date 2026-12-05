@@ -1,0 +1,11 @@
+{
+  "rule": "T36",
+  "description": "A website's stage waits for a person (a manual stage).",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "    isSkippable: false\n    lockBehavior: sequential",
+      "replace": "    isSkippable: false\n    trigger: manual\n    lockBehavior: sequential"
+    }
+  ]
+}

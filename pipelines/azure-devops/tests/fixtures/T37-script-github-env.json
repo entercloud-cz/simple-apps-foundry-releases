@@ -1,0 +1,11 @@
+{
+  "rule": "T37",
+  "description": "A script writes $GITHUB_ENV, which changes the environment of every later step.",
+  "patches": [
+    {
+      "file": "scripts/java-archives.sh",
+      "find": "  saf_ci_variable SAF_SCAN_JAVA true",
+      "replace": "  echo \"SAF_SCAN_JAVA=true\" >> \"$GITHUB_ENV\""
+    }
+  ]
+}

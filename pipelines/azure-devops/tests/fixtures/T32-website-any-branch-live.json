@@ -1,0 +1,11 @@
+{
+  "rule": "T32",
+  "description": "Any branch publishes the live website: the default-branch route is gone.",
+  "patches": [
+    {
+      "file": "templates/stages/website-publish.yml",
+      "find": "    - ${{ elseif eq(variables['Build.SourceBranch'], parameters.app.defaultBranch) }}:",
+      "replace": "    - ${{ elseif ne(variables['Build.SourceBranch'], 'refs/heads/draft') }}:"
+    }
+  ]
+}

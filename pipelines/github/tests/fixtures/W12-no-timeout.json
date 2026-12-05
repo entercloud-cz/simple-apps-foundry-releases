@@ -1,0 +1,11 @@
+{
+  "rule": "W12",
+  "description": "Every job has a timeout.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "  scan:\n    needs: build\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n",
+      "replace": "  scan:\n    needs: build\n    runs-on: ubuntu-24.04\n"
+    }
+  ]
+}

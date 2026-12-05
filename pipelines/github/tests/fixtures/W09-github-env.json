@@ -1,0 +1,11 @@
+{
+  "rule": "W09",
+  "description": "$GITHUB_ENV changes the environment of every later step.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "        run: bash \"$GITHUB_WORKSPACE/s/core/pipelines/azure-devops/scripts/scan.sh\"",
+      "replace": "        run: echo \"SAF_X=1\" >> \"$GITHUB_ENV\""
+    }
+  ]
+}

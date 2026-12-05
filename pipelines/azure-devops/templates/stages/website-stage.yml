@@ -1,0 +1,314 @@
+# The one stage of a public website's run (ADR-0080, amended 2026-11-29 and 2026-11-30), included by
+# website-publish.yml only: stage deploy_<env> (the live website, or the portal's "go back") or draft_<env>
+# (the draft account).
+#
+# One job (with ONE parallel job, every job is a queue slot): a website publishes the plain files of public/
+# as they are, so nothing builds and nothing of the website runs anywhere.
+#   release  the deployment job on the website's environment {slug}-{env}: Required template, Branch control and
+#            Exclusive lock, never an Approval (the reviewed request that created the website is the human
+#            approval). It runs nothing of the repository: the checkout is data.
+#            deliver: validate-run and the branch check (website-publish.sh validate), `platform check --strict`
+#            on the checkout, the content (public/ packed as `site`), Trivy's secret scan (any finding stops the
+#            publish), the release manifest and its artifacts; then AzureCLI@2 with sc-{slug}-{env} uploads only
+#            what changed (scripts/website-deploy.sh), writes the release marker and reads the index back.
+#            redeploy: run N checked (source-run.sh validate, verify with the job token, check) and its `site`
+#            and `release-manifest` downloaded from it, then the same upload.
+#            A live publish takes a retention lease on the run whose content it publishes (before uploading, so a
+#            failed lease publishes nothing). Both end with the deploy event (steps/deploy-event.yml): the portal
+#            records a live publish and tells the owner about a failed draft. A step that stops for a known reason
+#            writes saf-out/release-result/website-failure.json (secret, not-ready, content), which the portal
+#            shows as the website's own check.
+#
+# lockBehavior sequential: the live website and its draft share the environment's Exclusive lock, and
+# runLatest would cancel a waiting live publish for a newer push to draft (and back). Every run publishes in
+# turn; the newer-run guard of each target keeps an older run from overwriting a newer one.
+#
+# Untrusted values reach scripts only through `env:` (T08). Layout: core -> s/core, platform-config (self)
+# -> s/config, the website -> s/app.
+
+parameters:
+  - name: app
+    type: object
+  - name: environment
+    type: object
+  - name: action
+    type: string
+    values:
+      - deliver
+      - redeploy
+  - name: sourceRunId
+    type: number
+    default: 0
+  # deploy = the live website (stage deploy_<env>), draft = the draft account (stage draft_<env>).
+  - name: stage
+    type: string
+    values:
+      - deploy
+      - draft
+  # convertToJson of app-delivery.yml's five parameters, for validate-run.
+  - name: runParameters
+    type: string
+
+stages:
+  - stage: ${{ parameters.stage }}_${{ parameters.environment.name }}
+    displayName: Publish the website (${{ parameters.stage }}, ${{ parameters.environment.name }})
+    dependsOn: []
+    isSkippable: false
+    lockBehavior: sequential
+    pool:
+      name: Azure Pipelines
+      vmImage: ubuntu-24.04
+    jobs:
+      # -----------------------------------------------------------------------------------------
+      # release: trusted; the only job, with Azure credentials (inside AzureCLI@2) and, in two steps,
+      # the job token. Nothing of the website runs here.
+      # -----------------------------------------------------------------------------------------
+      - deployment: release
+        displayName: Publish the website (${{ parameters.stage }})
+        pool:
+          name: Azure Pipelines
+          vmImage: ubuntu-24.04
+        environment: ${{ parameters.app.slug }}-${{ parameters.environment.name }}
+        timeoutInMinutes: 30
+        variables:
+          - name: saf.appRef
+            value: $[ resources.repositories.app.ref ]
+          - name: saf.appVersion
+            value: $[ resources.repositories.app.version ]
+          - name: saf.coreRef
+            value: $[ resources.repositories.core.ref ]
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # Deployment jobs download every artifact of the run unless told otherwise.
+                - download: none
+                - template: ../steps/deployment-setup.yml
+                  parameters:
+                    # Trivy's secret scanner needs no database.
+                    ${{ if eq(parameters.action, 'deliver') }}:
+                      tools: [node, bicep, trivy]
+                    ${{ if eq(parameters.action, 'redeploy') }}:
+                      tools: [node, bicep]
+                - ${{ if eq(parameters.action, 'deliver') }}:
+                  # The website's repository as DATA: read, hashed, scanned and copied, never run.
+                  - checkout: app
+                    path: s/app
+                    fetchDepth: 1
+                    fetchTags: false
+                    submodules: false
+                    lfs: false
+                    persistCredentials: false
+                    target:
+                      commands: restricted
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-publish.sh" validate
+                    displayName: Validate the run (parameters, branch, core)
+                    env:
+                      SAF_PARAMS_JSON: ${{ parameters.runParameters }}
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                      SAF_DEFAULT_BRANCH: ${{ parameters.app.defaultBranch }}
+                      BUILD_SOURCEBRANCH: $(Build.SourceBranch)
+                      RESOURCES_REPOSITORIES_APP_REF: $(saf.appRef)
+                      RESOURCES_REPOSITORIES_CORE_REF: $(saf.coreRef)
+                      ${{ if eq(parameters.stage, 'draft') }}:
+                        SAF_TARGET: draft
+                      ${{ if ne(parameters.stage, 'draft') }}:
+                        SAF_TARGET: live
+                    target:
+                      commands: restricted
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-check.sh"
+                    displayName: platform check --strict (website rules)
+                    env:
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                    target:
+                      commands: restricted
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-publish.sh" content
+                    displayName: The content of public/, checked and hashed (site-files.json)
+                    env:
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                    target:
+                      commands: restricted
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-publish.sh" scan
+                    displayName: Trivy (secrets in the content)
+                    target:
+                      commands: restricted
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-publish.sh" release
+                    displayName: Release manifest (content hash)
+                    env:
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                      RESOURCES_REPOSITORIES_APP_REF: $(saf.appRef)
+                      RESOURCES_REPOSITORIES_APP_VERSION: $(saf.appVersion)
+                      RESOURCES_REPOSITORIES_CORE_REF: $(saf.coreRef)
+                      ${{ if eq(parameters.stage, 'draft') }}:
+                        SAF_TARGET: draft
+                      ${{ if ne(parameters.stage, 'draft') }}:
+                        SAF_TARGET: live
+                    target:
+                      commands: restricted
+                  - task: PublishPipelineArtifact@1
+                    displayName: Publish site
+                    inputs:
+                      targetPath: $(Pipeline.Workspace)/saf-out/site
+                      artifact: site
+                      publishLocation: pipeline
+                    target:
+                      commands: restricted
+                  - task: PublishPipelineArtifact@1
+                    displayName: Publish SARIF
+                    condition: succeededOrFailed()
+                    inputs:
+                      targetPath: $(Pipeline.Workspace)/saf-out/CodeAnalysisLogs
+                      artifact: CodeAnalysisLogs-build
+                      publishLocation: pipeline
+                    target:
+                      commands: restricted
+                  - task: PublishPipelineArtifact@1
+                    displayName: Publish release manifest (site-files.json, scan)
+                    condition: succeededOrFailed()
+                    inputs:
+                      targetPath: $(Pipeline.Workspace)/saf-out/release-manifest
+                      artifact: release-manifest
+                      publishLocation: pipeline
+                    target:
+                      commands: restricted
+                - ${{ if eq(parameters.action, 'redeploy') }}:
+                  # The redeploy run has no other job: validate its parameters here.
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/source-run.sh" validate
+                    displayName: Validate run parameters (validate-run)
+                    env:
+                      SAF_PARAMS_JSON: ${{ parameters.runParameters }}
+                      RESOURCES_REPOSITORIES_CORE_REF: $(saf.coreRef)
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                      SAF_SOURCE_RUN_ID: ${{ parameters.sourceRunId }}
+                      SAF_TARGET: ${{ parameters.environment.name }}
+                      SAF_TARGET_KIND: ${{ parameters.environment.kind }}
+                      SAF_DEFAULT_BRANCH: ${{ parameters.app.defaultBranch }}
+                      SAF_KIND: website
+                    target:
+                      commands: restricted
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/source-run.sh" verify
+                    displayName: Verify run ${{ parameters.sourceRunId }} (pipeline, live publish, default branch)
+                    env:
+                      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                      SAF_SOURCE_RUN_ID: ${{ parameters.sourceRunId }}
+                      SAF_TARGET: ${{ parameters.environment.name }}
+                      SAF_TARGET_KIND: ${{ parameters.environment.kind }}
+                      SAF_DEFAULT_BRANCH: ${{ parameters.app.defaultBranch }}
+                      SAF_KIND: website
+                    target:
+                      commands: restricted
+                  # TODO(verify) ADO-22: DownloadPipelineArtifact@2 with buildType specific reads another
+                  # run of the same pipeline with the job token ("Limit job authorization scope" on).
+                  - task: DownloadPipelineArtifact@2
+                    displayName: Download release-manifest of run ${{ parameters.sourceRunId }}
+                    inputs:
+                      buildType: specific
+                      project: $(System.TeamProjectId)
+                      definition: $(System.DefinitionId)
+                      buildVersionToDownload: specific
+                      pipelineId: ${{ parameters.sourceRunId }}
+                      artifactName: release-manifest
+                      targetPath: $(Pipeline.Workspace)/source-run/release-manifest
+                    target:
+                      commands: restricted
+                  - task: DownloadPipelineArtifact@2
+                    displayName: Download site of run ${{ parameters.sourceRunId }}
+                    inputs:
+                      buildType: specific
+                      project: $(System.TeamProjectId)
+                      definition: $(System.DefinitionId)
+                      buildVersionToDownload: specific
+                      pipelineId: ${{ parameters.sourceRunId }}
+                      artifactName: site
+                      targetPath: $(Pipeline.Workspace)/source-run/site
+                    target:
+                      commands: restricted
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/source-run.sh" check
+                    displayName: Check the artifacts of run ${{ parameters.sourceRunId }}
+                    env:
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                      SAF_SOURCE_RUN_ID: ${{ parameters.sourceRunId }}
+                      SAF_TARGET: ${{ parameters.environment.name }}
+                      SAF_TARGET_KIND: ${{ parameters.environment.kind }}
+                      SAF_DEFAULT_BRANCH: ${{ parameters.app.defaultBranch }}
+                      SAF_KIND: website
+                    target:
+                      commands: restricted
+                - ${{ if ne(parameters.stage, 'draft') }}:
+                  # Retention lease on the run whose content goes live (deliver: this run; redeploy: run N),
+                  # before the upload: a lease that fails publishes nothing. The job token in this step only.
+                  # TODO(verify) ADO-22: the job token may create retention leases.
+                  - bash: bash "$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/retain.sh"
+                    displayName: Retention lease (${{ parameters.environment.name }})
+                    env:
+                      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                      SAF_SLUG: ${{ parameters.app.slug }}
+                      SAF_ENV_NAME: ${{ parameters.environment.name }}
+                      ${{ if eq(parameters.action, 'redeploy') }}:
+                        SAF_RETAIN_RUN_ID: ${{ parameters.sourceRunId }}
+                      ${{ if ne(parameters.action, 'redeploy') }}:
+                        SAF_RETAIN_RUN_ID: $(Build.BuildId)
+                      ${{ if eq(parameters.environment.kind, 'prod') }}:
+                        SAF_RETAIN_DAYS: 365
+                      ${{ if ne(parameters.environment.kind, 'prod') }}:
+                        SAF_RETAIN_DAYS: 90
+                    target:
+                      commands: restricted
+                # AzureCLI@2 logs in with the service connection (workload identity federation) in its own
+                # AZURE_CONFIG_DIR. Restricted: the script uses only task.logissue; it sets no variables.
+                - task: AzureCLI@2
+                  displayName: Upload what changed, release marker, smoke test
+                  inputs:
+                    azureSubscription: sc-${{ parameters.app.slug }}-${{ parameters.environment.name }}
+                    scriptType: bash
+                    scriptLocation: scriptPath
+                    scriptPath: $(Pipeline.Workspace)/s/core/pipelines/azure-devops/scripts/website-deploy.sh
+                    addSpnToEnvironment: false
+                    useGlobalConfig: false
+                    failOnStandardError: false
+                    workingDirectory: $(Pipeline.Workspace)
+                  env:
+                    SAF_SLUG: ${{ parameters.app.slug }}
+                    SAF_ENV_NAME: ${{ parameters.environment.name }}
+                    SAF_ACTION: ${{ parameters.action }}
+                    SAF_SERVICE_CONNECTION: sc-${{ parameters.app.slug }}-${{ parameters.environment.name }}
+                    SAF_ADO_ENVIRONMENT: ${{ parameters.app.slug }}-${{ parameters.environment.name }}
+                    ${{ if eq(parameters.stage, 'draft') }}:
+                      SAF_TARGET: draft
+                    ${{ if ne(parameters.stage, 'draft') }}:
+                      SAF_TARGET: live
+                  target:
+                    commands: restricted
+                - ${{ if ne(parameters.stage, 'draft') }}:
+                  - template: ../steps/deployment-finish.yml
+                    parameters:
+                      app: ${{ parameters.app }}
+                      environment: ${{ parameters.environment }}
+                - ${{ if eq(parameters.stage, 'draft') }}:
+                  # A draft is no deployment of the website: no lease, never a row of the deploy history. Its
+                  # summary, its result (with website-failure.json when it stopped for a known reason) and the
+                  # deploy event, so the portal can tell the owner about a failed draft.
+                  - bash: |
+                      set -euo pipefail
+                      summary="$PIPELINE_WORKSPACE/saf-out/release-result/summary.md"
+                      if [ -f "$summary" ]; then
+                        echo "##vso[task.uploadsummary]$summary"
+                      fi
+                    displayName: Upload run summary
+                    condition: succeededOrFailed()
+                    target:
+                      commands: any
+                  - task: PublishPipelineArtifact@1
+                    displayName: Publish release-result-draft-${{ parameters.environment.name }}
+                    condition: succeededOrFailed()
+                    inputs:
+                      targetPath: $(Pipeline.Workspace)/saf-out/release-result
+                      artifact: release-result-draft-${{ parameters.environment.name }}
+                      publishLocation: pipeline
+                    target:
+                      commands: restricted
+                  - template: ../steps/deploy-event.yml
+                    parameters:
+                      app: ${{ parameters.app }}
+                      environment: ${{ parameters.environment }}

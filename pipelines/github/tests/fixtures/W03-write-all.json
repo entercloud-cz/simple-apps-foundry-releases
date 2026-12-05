@@ -1,0 +1,11 @@
+{
+  "rule": "W03",
+  "description": "A job never takes write-all.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "    timeout-minutes: 60\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/download-artifact",
+      "replace": "    timeout-minutes: 60\n    permissions: write-all\n    steps:\n      - uses: actions/download-artifact"
+    }
+  ]
+}

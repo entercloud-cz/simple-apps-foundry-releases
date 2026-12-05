@@ -1,0 +1,11 @@
+{
+  "rule": "W04",
+  "description": "A reusable workflow called by a branch, not a release tag.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "jobs:\n",
+      "replace": "jobs:\n  delegate:\n    uses: contoso/contoso-core/.github/workflows/delivery.yml@main\n    permissions:\n      contents: read\n"
+    }
+  ]
+}

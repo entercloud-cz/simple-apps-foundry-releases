@@ -1,0 +1,10 @@
+{
+  "rule": "P26",
+  "description": "A website script uploads without an entry on the mutation allow-list.",
+  "patches": [
+    {
+      "file": "scripts/website-publish.sh",
+      "append": "az storage blob upload --account-name x --auth-mode login --container-name y --name z --file f\n"
+    }
+  ]
+}

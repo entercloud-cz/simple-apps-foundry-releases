@@ -1,0 +1,29 @@
+{
+  "description": "A website whose delivery.yml still names build npm (written before 2026-11-30): it compiles to the one publish job (never a compile-time error, which would drop the repository trigger, WEB-11); validate-run refuses the run at run time.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/main"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website",
+      "build": "npm"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "deploy_prod"
+    ]
+  }
+}
