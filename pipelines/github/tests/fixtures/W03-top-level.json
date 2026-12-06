@@ -1,0 +1,11 @@
+{
+  "rule": "W03",
+  "description": "Without permissions: {} at the top, a job without its own gets the token's defaults.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "permissions: {}\n",
+      "replace": "permissions:\n  contents: read\n"
+    }
+  ]
+}

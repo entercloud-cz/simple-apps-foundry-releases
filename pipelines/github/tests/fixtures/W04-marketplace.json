@@ -1,0 +1,11 @@
+{
+  "rule": "W04",
+  "description": "A marketplace action runs foreign code in a trusted job.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "      - name: scan\n",
+      "replace": "      - uses: someone/scanner@0123456789abcdef0123456789abcdef01234567\n      - name: scan\n"
+    }
+  ]
+}

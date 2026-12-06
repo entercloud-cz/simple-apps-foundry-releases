@@ -1,0 +1,18 @@
+{
+  "clientId": {
+    "type": "String",
+    "value": "00000000-0000-0000-0000-00000000e201"
+  },
+  "applicationObjectId": {
+    "type": "String",
+    "value": "00000000-0000-0000-0000-00000000e203"
+  },
+  "servicePrincipalId": {
+    "type": "String",
+    "value": "00000000-0000-0000-0000-00000000e204"
+  },
+  "redirectUri": {
+    "type": "String",
+    "value": "https://demo.contoso.com/.auth/login/aad/callback"
+  }
+}

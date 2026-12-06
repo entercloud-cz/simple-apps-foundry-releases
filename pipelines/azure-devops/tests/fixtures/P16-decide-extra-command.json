@@ -1,0 +1,11 @@
+{
+  "rule": "P16",
+  "description": "entra-decide.sh sets nothing but the output entraNeeded.",
+  "patches": [
+    {
+      "file": "scripts/provisioning/entra-decide.sh",
+      "find": "saf_ci_output entraNeeded \"$needed\"",
+      "replace": "saf_ci_output entraNeeded \"$needed\"\nsaf_ci_variable saf.entraResult Succeeded"
+    }
+  ]
+}

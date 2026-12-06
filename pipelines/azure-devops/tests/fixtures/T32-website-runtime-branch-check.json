@@ -1,0 +1,11 @@
+{
+  "rule": "T32",
+  "description": "The publish job doesn't check the app ref it checked out against the target's branch.",
+  "patches": [
+    {
+      "file": "scripts/website-publish.sh",
+      "find": "if [ \"$RESOURCES_REPOSITORIES_APP_REF\" != \"$want\" ]; then",
+      "replace": "if [ \"$RESOURCES_REPOSITORIES_APP_REF\" = \"\" ]; then"
+    }
+  ]
+}

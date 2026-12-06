@@ -1,0 +1,11 @@
+{
+  "rule": "W13",
+  "description": "A failed deploy step must fail the job.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "      - name: deploy\n",
+      "replace": "      - name: deploy\n        continue-on-error: true\n"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "rule": "T30",
+  "description": "set -a would export every variable, the token included.",
+  "patches": [
+    {
+      "file": "scripts/report.sh",
+      "find": "set -euo pipefail\n\n# The CI shim first",
+      "replace": "set -euo pipefail\nset -a\n\n# The CI shim first"
+    }
+  ]
+}

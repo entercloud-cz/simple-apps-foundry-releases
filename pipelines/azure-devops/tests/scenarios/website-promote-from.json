@@ -1,0 +1,28 @@
+{
+  "description": "A website promotes nothing: its environment has no promoteFrom.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/main"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": "nonprod"
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "errors": [
+      "a website promotes nothing (promoteFrom must be empty)"
+    ]
+  }
+}

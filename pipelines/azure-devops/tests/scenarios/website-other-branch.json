@@ -1,0 +1,28 @@
+{
+  "description": "A website's run for another branch compiles (so the repository trigger is registered) into one stage that only fails: only the default branch and draft publish.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/feature/new-page"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": ""
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "stages": [
+      "refuse_prod"
+    ]
+  }
+}

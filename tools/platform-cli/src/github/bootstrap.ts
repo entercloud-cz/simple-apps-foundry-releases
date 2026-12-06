@@ -1,0 +1,1076 @@
+import { readFileSync } from "node:fs";
+import { basename } from "node:path";
+import { CheckFailed, isObject, own } from "../pipeline/common.js";
+import { entraChangesMode, instanceDefault, instanceEnvironmentsOrdered, platformConfigDefaultBranch } from "../provisioning/model.js";
+import type { Instance } from "../provisioning/model.js";
+import type { BootstrapOutputs } from "../ado/bootstrap.js";
+import { renderGenerated, renderGithubCodeOwners } from "../provisioning/generate.js";
+import { runStep } from "../scm/items.js";
+import type { Item, StepPlan } from "../scm/items.js";
+import type { GithubClient } from "./client.js";
+import {
+  githubCoreRepository,
+  githubCoreTagCreationRuleset,
+  githubCoreTagsRuleset,
+  githubEntraEnvironment,
+  githubInstanceProperty,
+  githubPlatformConfigRepository,
+  githubPlatformConfigReviewRuleset,
+  githubPlatformConfigRuleset,
+  githubPlatformEnvironment,
+  githubPlatformPlanEnvironment,
+  githubPlatformTeam,
+} from "./names.js";
+
+/**
+ * `platform github bootstrap plan|apply --phase organization|teams|core|config|environments`: the GitHub objects of
+ * an instance (ADR-0081 sections 3, 7 and 10), the twin of `platform ado bootstrap`, run once by an owner of the
+ * organisation with their own token (`gh auth token`, scopes repo, workflow and admin:org). Plan only reads; apply creates and
+ * updates object by object and deletes nothing but an environment's extra deployment branch. The organisation may
+ * hold other work (ADR-0081 section 3), so:
+ *
+ * - every repository the instance creates gets the custom property saf-instance = naming.prefix at once, and an
+ *   existing repository of one of the instance's names without that value stops the phase (blocked): the instance
+ *   never takes over what isn't marked as its own (GH-15). Its team carries the mark in its description;
+ * - organisation-level changes (the property's definition) are rows of their own (`organizationLevel`), listed again
+ *   below the plan; the organisation's other settings are only read.
+ *
+ *   organization  reads the organisation: the person is an owner, Actions run in its repositories, the artifact
+ *                 retention (at least the 30 days a run may wait for its reviewers, section 4), the OIDC subject
+ *                 template (GitHub's default is what the instance's federated credentials match, GH-1) and the base
+ *                 permission of its members (never changed, GH-33): admin is a blocked row (every member could then
+ *                 change the rulesets and the environments), write and an unknown value are warn rows. Defines the
+ *                 custom property saf-instance (a string, values editable by organisation actors only, open question
+ *                 8) when it is missing: the one organisation-level change.
+ *   teams         the platform team {prefix}-platform (closed; GitHub makes its creator a maintainer): the approvers
+ *                 of the platform's environments and the code owners of platform-config (section 7). In `manual` its
+ *                 members are kept on GitHub (a warn row below two: a change needs a reviewer other than its author);
+ *                 in `teamSync` and `emu` a person links it to approvals.platformTeam on GitHub (GH-10).
+ *   core          {prefix}-core (private, marked): Actions access `organization`, so the instance's repositories may
+ *                 call its reusable workflows (GH-3); the platform team may read it; two rulesets on every tag
+ *                 (`~ALL`): {prefix}-core-tags (no deletion, no update, no force push, no bypass: GH-3, GH-33) and
+ *                 {prefix}-core-tag-creation (no creation, the organisation's owners bypass it: GH-33; amended
+ *                 2026-12-05). Pushes nothing: `instance.sh core` pushes the release's tag (ADR-0067), and only after
+ *                 this phase succeeded, so both rulesets exist before the first tag.
+ *   config        {prefix}-platform-config (private, marked): while it has no commit, instance.yaml (the --instance
+ *                 file, byte for byte) and .github/CODEOWNERS (the platform team owns everything), else only compared;
+ *                 the platform team may write (code owners need it); GitHub's default OIDC subject when the
+ *                 organisation has a template; two rulesets on the default branch: {prefix}-platform-config-review (the
+ *                 code owners' review, no approval of one's own last push, stale approvals dismissed; with
+ *                 approvals.allowSelfApproval the platform team may bypass it, for pull requests, and only it) and
+ *                 {prefix}-platform-config (a pull request, the required check `validation` from GitHub Actions
+ *                 (section 8), no deletion, no force push, no bypass; amended 2026-12-05). Until the review ruleset
+ *                 is in place, {prefix}-platform-config asks for the review itself (fail closed). The repository
+ *                 allows auto-merge (its own setting), which the portal App uses on a request's pull request (section 5).
+ *   environments  (a blocked row, and nothing written, while the members' base permission is admin) in platform-config, per environment platform-{env}-plan (no reviewer: the plan job only previews),
+ *                 platform-{env} and, with approvals.entraChanges separate, platform-entra-{env} (section 4): the
+ *                 platform team as required reviewer, self-review prevented unless approvals.allowSelfApproval;
+ *                 deployments from the default branch only; on the plan and deploy environments the variables
+ *                 AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_SUBSCRIPTION_ID of that environment's provisioning
+ *                 identity (--identities, the bootstrap's outputs), which core's platform workflow signs in with
+ *                 through its federated credential (section 6).
+ *
+ * Every call is one of the instance's organisation, its own repositories or GitHub's public apps. TODO(verify) GH-17:
+ * the calls as an owner with an OAuth token of the GitHub CLI.
+ */
+
+export type GithubBootstrapPhase = "organization" | "teams" | "core" | "config" | "environments";
+export const GITHUB_BOOTSTRAP_PHASES: readonly GithubBootstrapPhase[] = ["organization", "teams", "core", "config", "environments"];
+
+/** The required check of platform-config's ruleset: the job of its validation workflow (ADR-0081 section 8). */
+export const VALIDATION_CHECK = "validation";
+/** The longest an Actions artifact must live: a job waiting for its reviewers (ADR-0081 section 4). */
+export const ARTIFACT_DAYS = 30;
+/** The token scopes the phases need (a classic or OAuth token; a fine-grained token lists none). */
+/** repo: the repositories; workflow: the seed's .github/workflows/validation.yml; admin:org: saf-instance and the team. */
+const SCOPES = ["repo", "workflow", "admin:org"];
+
+export interface GithubRepoRef {
+  id: number;
+  name: string;
+  defaultBranch: string;
+  visibility: string;
+}
+
+export interface GithubBootstrapResult {
+  /** The organisation's page. */
+  organization: string;
+  /** The organisation's ID: the repository_owner_id of its OIDC tokens (ADR-0081 section 6). */
+  organizationId?: number;
+  /** teams: the platform team, null while it doesn't exist. */
+  team?: { id: number; slug: string } | null;
+  /**
+   * core: the repository (null while it doesn't exist), the address `instance.sh core` pushes to, and its tags among
+   * [coreVersion] (instance.yaml's release; `platform instance status` needs no more).
+   */
+  core?: { repository: GithubRepoRef | null; cloneUrl: string; tags: string[] };
+  /** config: platform-config, null while it doesn't exist. */
+  config?: { repository: GithubRepoRef | null };
+}
+
+const str = (o: unknown, k: string): string | undefined => {
+  const v = isObject(o) ? own(o, k) : undefined;
+  return typeof v === "string" ? v : undefined;
+};
+const num = (o: unknown, k: string): number | undefined => {
+  const v = isObject(o) ? own(o, k) : undefined;
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : undefined;
+};
+const obj = (v: unknown): Record<string, unknown> => (isObject(v) ? v : {});
+const seg = (s: string): string => encodeURIComponent(s);
+
+/**
+ * Whether `actual` holds everything of `desired`: objects key by key (extra keys of GitHub's answer are fine), arrays
+ * element by element with equal length, other values equal. Rules are compared sorted by type.
+ */
+export function holds(desired: unknown, actual: unknown): boolean {
+  if (Array.isArray(desired)) {
+    if (!Array.isArray(actual) || actual.length !== desired.length) return false;
+    return desired.every((d, i) => holds(d, actual[i]));
+  }
+  if (isObject(desired)) return isObject(actual) && Object.entries(desired).every(([k, v]) => holds(v, own(actual, k)));
+  return desired === actual;
+}
+
+const byType = (rules: unknown): unknown[] => (Array.isArray(rules) ? [...rules].sort((a, b) => String(str(a, "type")).localeCompare(String(str(b, "type")))) : []);
+
+export interface RulesetBody {
+  name: string;
+  target: "branch" | "tag";
+  enforcement: "active";
+  conditions: { ref_name: { include: string[]; exclude: string[] } };
+  bypass_actors: unknown[];
+  rules: { type: string; parameters?: Record<string, unknown> }[];
+}
+
+/**
+ * Every tag of the repository: `~ALL`, not `refs/tags/v*`. GitHub matches a ruleset's patterns with fnmatch, where `*`
+ * doesn't cross a `/` (its example: `qa/*` "will not match `qa/foo/bar`"), so `refs/tags/v*` leaves `refs/tags/v0/x` out,
+ * while the platform identities' credentials (`job_workflow_ref matches '...@refs/tags/v*'`) very likely accept it (Verify
+ * in sandbox: GH-20, GH-33: whether Entra's `matches` lets `*` cross `/`). The instance's core holds release tags only,
+ * created by `instance.sh core` as `refs/tags/<version>` and never moved or deleted by anything, so no tag needs to stay
+ * outside either ruleset. `~ALL` is documented for "all branches"; for a tag ruleset it is GitHub's "All tags" (Verify in
+ * sandbox: GH-33).
+ */
+const ALL_TAGS = (): RulesetBody["conditions"] => ({ ref_name: { include: ["~ALL"], exclude: [] } });
+
+/**
+ * {prefix}-core-tags: no tag of core is ever deleted, moved or force-pushed, by anyone, an owner included: no bypass
+ * (GH-3; that an owner who bypasses {prefix}-core-tag-creation is still bound by this one: Verify in sandbox: GH-33).
+ */
+export function coreTagsRuleset(prefix: string): RulesetBody {
+  return {
+    name: githubCoreTagsRuleset(prefix),
+    target: "tag",
+    enforcement: "active",
+    conditions: ALL_TAGS(),
+    bypass_actors: [],
+    rules: [{ type: "deletion" }, { type: "non_fast_forward" }, { type: "update" }],
+  };
+}
+
+/**
+ * The bypass of {prefix}-core-tag-creation: the organisation's owners, always. `instance.sh core` pushes the release tag
+ * with an owner's own token (ADR-0081). GitHub's REST documentation: `actor_id` "is ignored" for `OrganizationAdmin`
+ * (1 is what older documentation asked for), `bypass_mode` is `always`, `pull_request` or `exempt`, and `pull_request`
+ * "is only applicable to branch rulesets". `always` leaves a bypass audit entry (`exempt` would not). Verify in
+ * sandbox: GH-33.
+ */
+export const ORGANIZATION_ADMIN_BYPASS = { actor_type: "OrganizationAdmin", actor_id: 1, bypass_mode: "always" } as const;
+
+/**
+ * {prefix}-core-tag-creation: nobody but an organisation owner creates a tag in core, whatever its name (ALL_TAGS: a
+ * name with a slash, `v0/x`, is no `refs/tags/v*`). The `creation` rule: "only allow
+ * users with bypass permission to create matching refs". A second ruleset beside {prefix}-core-tags, so that the
+ * creation bypass never weakens the tags' immutability: {prefix}-core-tags has no bypass, and an owner who bypasses this
+ * ruleset is still bound by that one (Verify in sandbox: GH-33: GitHub's documentation says the rules of all rulesets
+ * that match a ref are aggregated, but not how a bypass of one interacts with the others; the same question as GH-32).
+ *
+ * Why it exists: `{prefix}-core` is write for whoever the organisation's base permission, a custom organisation role, a
+ * GitHub App on all repositories or a direct grant gives write, and write creates a new tag. The platform identities'
+ * federated credentials take core's workflow at any `v*` tag, so a missing layer of defence, not a takeover: the credential
+ * also pins platform-config's environment, environments deploy from the default branch only, the caller pins the
+ * version through a reviewed pull request, and `instance.sh core` stops on a tag at another commit.
+ */
+export function coreTagCreationRuleset(prefix: string): RulesetBody {
+  return {
+    name: githubCoreTagCreationRuleset(prefix),
+    target: "tag",
+    enforcement: "active",
+    conditions: ALL_TAGS(),
+    bypass_actors: [{ ...ORGANIZATION_ADMIN_BYPASS }],
+    rules: [{ type: "creation" }],
+  };
+}
+
+/**
+ * The one bypass of the instance's rulesets on platform-config (ADR-0081, amended 2026-12-05): the platform team, for pull requests only,
+ * so a direct push stays refused. A Team actor takes the team's ID; `bypass_mode: pull_request` is GitHub's "for pull
+ * requests only". GitHub's documentation lists teams as bypass actors, "excluding secret teams" (the platform team is
+ * visible); it doesn't say whether the team needs access to the repository. Verify in sandbox: GH-32.
+ */
+export const teamBypass = (teamId: number) => ({ actor_type: "Team", actor_id: teamId, bypass_mode: "pull_request" }) as const;
+
+const REVIEW = {
+  required_approving_review_count: 1,
+  dismiss_stale_reviews_on_push: true,
+  require_code_owner_review: true,
+  require_last_push_approval: true,
+  required_review_thread_resolution: false,
+};
+
+/**
+ * {prefix}-platform-config: every change of the default branch is a pull request that passes `validation`, and
+ * nothing deletes or force-pushes the branch. It has no bypass.
+ *
+ * `reviewElsewhere` says the review is held by the ruleset {prefix}-platform-config-review, so this one asks for none
+ * (count 0) and an actor that bypasses that one never skips this one (Verify in sandbox: GH-32: that GitHub keeps
+ * the rules of the other rulesets in force for a bypassing actor). While the review ruleset isn't in place and
+ * matching, this ruleset holds the review itself (the combined shape of before 2026-12-05), so the default branch
+ * never loses it: it fails closed.
+ */
+export function platformConfigRuleset(prefix: string, actionsAppId: number, reviewElsewhere: boolean): RulesetBody {
+  return {
+    name: githubPlatformConfigRuleset(prefix),
+    target: "branch",
+    enforcement: "active",
+    conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+    bypass_actors: [],
+    rules: [
+      { type: "deletion" },
+      { type: "non_fast_forward" },
+      {
+        type: "pull_request",
+        parameters: reviewElsewhere
+          ? {
+              required_approving_review_count: 0,
+              dismiss_stale_reviews_on_push: false,
+              require_code_owner_review: false,
+              require_last_push_approval: false,
+              required_review_thread_resolution: false,
+            }
+          : { ...REVIEW },
+      },
+      {
+        type: "required_status_checks",
+        parameters: {
+          strict_required_status_checks_policy: false,
+          required_status_checks: [{ context: VALIDATION_CHECK, integration_id: actionsAppId }],
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * {prefix}-platform-config-review: the platform team's review of every pull request. It holds the review and nothing
+ * else, so that its bypass list can too. With `bypassTeamId` (the platform team's ID, with approvals.allowSelfApproval,
+ * ADR-0034) the members of that team may merge any pull request without it, only through a pull request; without,
+ * nobody bypasses.
+ */
+export function platformConfigReviewRuleset(prefix: string, bypassTeamId?: number): RulesetBody {
+  return {
+    name: githubPlatformConfigReviewRuleset(prefix),
+    target: "branch",
+    enforcement: "active",
+    conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+    bypass_actors: bypassTeamId === undefined ? [] : [{ ...teamBypass(bypassTeamId) }],
+    rules: [{ type: "pull_request", parameters: { ...REVIEW } }],
+  };
+}
+
+/**
+ * A bypass list as sorted keys: the type, the actor's ID and the mode (an absent mode is GitHub's default, `always`).
+ * An `OrganizationAdmin` has no ID that matters: GitHub's documentation says `actor_id` "is ignored" for it, so what the
+ * answer holds there (1, null, none) is never drift.
+ */
+const bypassKeys = (list: unknown): string[] =>
+  (Array.isArray(list) ? list : [])
+    .map((a) => {
+      const type = str(a, "actor_type") ?? "";
+      return `${type} ${type === "OrganizationAdmin" ? "-" : String(isObject(a) ? own(a, "actor_id") : "")} ${str(a, "bypass_mode") ?? "always"}`;
+    })
+    .sort();
+
+export interface RulesetDrift {
+  /** What differs from the desired ruleset, by name (target, enforcement, conditions, bypass_actors, rules). */
+  differs: string[];
+  /**
+   * GitHub didn't return the bypass list. Its REST documentation says the property is returned only to a reader with
+   * write access to the ruleset, so an absent list is unknown, never "nobody may bypass".
+   */
+  bypassUnknown: boolean;
+}
+
+/** Compares a stored ruleset with the desired one on what the platform owns (extra keys of GitHub's answer are fine). */
+export function rulesetDrift(desired: RulesetBody, actual: Record<string, unknown>): RulesetDrift {
+  const differs: string[] = (["target", "enforcement", "conditions"] as const).filter((k) => !holds(desired[k], own(actual, k)));
+  const list = own(actual, "bypass_actors");
+  const bypassUnknown = !Array.isArray(list);
+  if (!bypassUnknown && JSON.stringify(bypassKeys(desired.bypass_actors)) !== JSON.stringify(bypassKeys(list))) differs.push("bypass_actors");
+  if (!holds(byType(desired.rules), byType(own(actual, "rules")))) differs.push("rules");
+  return { differs, bypassUnknown };
+}
+
+export class GithubBootstrap {
+  readonly items: Item[] = [];
+  readonly result: GithubBootstrapResult;
+  private readonly org: string;
+  private readonly prefix: string;
+  /** The organisation's OIDC subject template, read once (null: GitHub's default). */
+  private orgSubject: string[] | null | undefined;
+  /** GET /orgs/{org} as an owner's token reads it, once (its ID, the members' base permission). */
+  private orgBody: unknown;
+
+  constructor(
+    private readonly client: GithubClient,
+    private readonly inst: Instance,
+    private readonly apply: boolean,
+    private readonly instancePath?: string,
+    /** The bootstrap outputs per environment (--identities): the provisioning identities the platform environments name. */
+    private readonly identities: Readonly<Record<string, BootstrapOutputs>> = {},
+  ) {
+    const gh = inst.scm.github;
+    if (inst.scm.provider !== "github" || !gh) throw new CheckFailed(["instance.yaml scm.provider must be github."]);
+    this.org = gh.organization;
+    this.prefix = inst.naming.prefix;
+    this.result = { organization: `${client.host.web}/${seg(this.org)}` };
+  }
+
+  private step(kind: string, name: string, fn: () => Promise<StepPlan>, organizationLevel = false): Promise<Item> {
+    return runStep(this.items, this.apply, kind, name, fn, organizationLevel ? { organizationLevel: true } : {});
+  }
+
+  private get orgPath(): string {
+    return `/orgs/${seg(this.org)}`;
+  }
+
+  private repoPath(name: string): string {
+    return `/repos/${seg(this.org)}/${seg(name)}`;
+  }
+
+  private get teamSlug(): string {
+    return githubPlatformTeam(this.prefix);
+  }
+
+  /** The person, their token's scopes, and that they own the organisation: every phase needs an owner. */
+  async resolve(): Promise<void> {
+    await this.step("owner", `${this.org}`, async () => {
+      const me = await this.client.answer("/user");
+      const login = str(me.json, "login");
+      if (!login) throw new CheckFailed(["GET /user returned no login: the token isn't a person's."]);
+      const scopes = me.headers.get("x-oauth-scopes");
+      if (scopes !== null) {
+        const have = scopes.split(",").map((s) => s.trim());
+        const lacking = SCOPES.filter((s) => !have.includes(s));
+        if (lacking.length) throw new CheckFailed([`the token of ${login} lacks the scopes ${lacking.join(", ")}: gh auth refresh -h ${this.client.host.host} -s ${lacking.join(",")}, then export GITHUB_TOKEN=$(gh auth token) again.`]);
+      }
+      const m = await this.client.find(`${this.orgPath}/memberships/${seg(login)}`);
+      if (!isObject(m)) throw new CheckFailed([`organisation ${this.org} not found, or ${login} isn't a member of it.`]);
+      if (str(m, "state") !== "active" || str(m, "role") !== "admin") {
+        throw new CheckFailed([`${login} is ${str(m, "state") === "active" ? `a ${str(m, "role") ?? "member"}` : "not yet an active member"} of ${this.org}, not an owner: an owner of the organisation runs these phases (the property saf-instance, the teams and the marks need one).`]);
+      }
+      this.orgBody = await this.client.find(this.orgPath);
+      this.result.organizationId = num(this.orgBody, "id");
+      return { status: "ok", detail: `${login} is an owner` };
+    });
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // organization
+  // ------------------------------------------------------------------------------------------
+
+  async organization(): Promise<void> {
+    await this.step("actions", `${this.org}: Actions`, async () => {
+      const p = await this.client.get(`${this.orgPath}/actions/permissions`);
+      const enabled = str(p, "enabled_repositories");
+      const allowed = str(p, "allowed_actions") ?? "unknown";
+      if (enabled === "none") throw new CheckFailed([`Actions are off for every repository of ${this.org}: an owner turns them on (Settings, Actions, General); every workflow of the instance needs them.`]);
+      if (enabled === "selected") return { status: "warn", detail: `Actions run only in selected repositories (allowed actions: ${allowed}): an owner adds each repository of the instance there, platform-config, core and every app's (an organisation-level change)` };
+      return { status: "ok", detail: `on for all repositories, allowed actions: ${allowed}` };
+    });
+    await this.step("retention", `${this.org}: artifacts and logs`, async () => {
+      const r = await this.client.find(`${this.orgPath}/actions/permissions/artifact-and-log-retention`);
+      const days = num(r, "days");
+      if (days === undefined) return { status: "warn", detail: "could not read the retention: check by hand that artifacts live at least 30 days" };
+      const max = num(r, "maximum_allowed_days");
+      if (days < ARTIFACT_DAYS) {
+        return { status: "warn", detail: `${days} days, less than the ${ARTIFACT_DAYS} days a run may wait for its reviewers (ADR-0081 section 4): an owner may raise it${max ? `, up to ${max}` : ""}` };
+      }
+      return { status: "ok", detail: `${days} days${max ? ` (maximum ${max})` : ""}; rollbacks read release records, not artifacts` };
+    });
+    await this.step("oidc", `${this.org}: OIDC subject`, async () => {
+      const keys = await this.orgSubjectTemplate();
+      if (!keys) return { status: "ok", detail: "GitHub's default, which the instance's federated credentials match (GH-1)" };
+      return {
+        status: "warn",
+        detail: `the organisation's template includes ${keys.join(", ")}: the instance's repositories use GitHub's default instead (the phase config sets it for platform-config); the organisation's template stays as it is (ADR-0081 section 3)`,
+      };
+    });
+    await this.step("base-permission", `${this.org}: base permission`, async () => this.basePermission());
+    const property = githubInstanceProperty();
+    await this.step(
+      "property",
+      `${this.org}: ${property}`,
+      async () => {
+        const p = await this.client.find(`${this.orgPath}/properties/schema/${seg(property)}`);
+        if (isObject(p)) {
+          const type = str(p, "value_type");
+          const editable = str(p, "values_editable_by");
+          if (type !== "string") throw new CheckFailed([`${property} exists as ${String(type)}, not as a string: the instance can't mark its repositories with its prefix; an owner looks at who defined it.`]);
+          if (editable !== "org_actors") {
+            throw new CheckFailed([`${property}'s values are editable by ${String(editable ?? "unknown")}: only organisation actors may set them, or a repository's admin could move a repository into the instance (ADR-0081 open question 8). An owner changes that (Settings, Custom properties).`]);
+          }
+          if (own(p, "required") === true) return { status: "warn", detail: "required: every repository of the organisation gets a value, not only the instance's" };
+          return { status: "ok", detail: "a string, values editable by organisation actors only" };
+        }
+        return {
+          status: "create",
+          detail: "a string, not required, values editable by organisation actors only: the mark of the instance's repositories",
+          change: async () => {
+            await this.client.write("PUT", `${this.orgPath}/properties/schema/${seg(property)}`, {
+              value_type: "string",
+              required: false,
+              description: "The SAF instance (its naming prefix) that owns this repository. Set only by the instance's onboarding and automation (ADR-0081).",
+              values_editable_by: "org_actors",
+            });
+          },
+        };
+      },
+      true,
+    );
+  }
+
+  /** The members' base permission as GET /orgs/{org} answered, undefined when it holds none (a token without the right, or null). */
+  private get baseLevel(): string | undefined {
+    return str(this.orgBody, "default_repository_permission");
+  }
+
+  /**
+   * Why `admin` stops the instance: every member has the admin role on every repository of the organisation, so any
+   * member may delete or replace the rulesets of {prefix}-core and platform-config, and change platform-config's
+   * environments (GitHub: configuring an environment needs admin): remove the reviewers of platform-{env}, widen its
+   * deployment branches, run core's workflow there from their own branch and so get the provisioning identity's Azure
+   * token. A takeover by any member, so it is a blocked row, like a saf-instance defined for repository actors. Blocked
+   * changes no organisation setting: an owner does that. Verify in sandbox: GH-33.
+   */
+  private adminBlocked(): CheckFailed {
+    const core = githubCoreRepository(this.prefix);
+    const config = githubPlatformConfigRepository(this.prefix);
+    return new CheckFailed([
+      `admin: every member of ${this.org} has the admin role on every repository of the organisation, ${core} and ${config} among them. A member may then delete or replace their rulesets and change ${config}'s environments (GitHub: configuring an environment needs admin): remove the reviewers of platform-{env}, widen its deployment branches, run core's workflow there from their own branch and so get the provisioning identity's Azure token. That is a takeover by any member, so the phases organization and environments stop until an owner lowers the base permission to read (or none) on GitHub (the organisation's Settings, Member privileges, Base permissions) and gives the platform team and the app teams their access through teams; the instance never changes it (GH-33)`,
+    ]);
+  }
+
+  /**
+   * The organisation's base permission (`default_repository_permission` of GET /orgs/{org}: read, write, admin or none,
+   * GitHub's documentation): what every member gets on every repository of the organisation, the instance's too.
+   * `read` and `none` are ok. `admin` is blocked (adminBlocked). From write up a member may push to `{prefix}-core`
+   * and create a tag in it; the ruleset {prefix}-core-tag-creation refuses that, and platform-config's rulesets hold its
+   * default branch, so `write` and a value this check doesn't know (treated as write or more) are warn rows. The
+   * instance never changes an organisation-wide setting (ADR-0081 section 3): an owner does. Absent (a token without
+   * the right, or null) is unknown, never ok. Verify in sandbox: GH-33.
+   */
+  private basePermission(): StepPlan {
+    const level = this.baseLevel;
+    const core = githubCoreRepository(this.prefix);
+    const creation = githubCoreTagCreationRuleset(this.prefix);
+    const lower = "an owner may lower it to read or none (the organisation's Settings, Member privileges, Base permissions) and give the platform team and the app teams their access through teams; the instance never changes it (GH-33)";
+    if (level === "none") return { status: "ok", detail: "none: members get no access to the instance's repositories from it" };
+    if (level === "read") return { status: "ok", detail: "read: members may read the instance's repositories, and nobody gets write from it" };
+    if (level === "write") {
+      return {
+        status: "warn",
+        detail: `write: every member of ${this.org} may push to every repository of the organisation, ${core} and ${githubPlatformConfigRepository(this.prefix)} among them. A new release tag in ${core} is still created only by an owner (the ruleset ${creation}, made by the phase core), and platform-config's default branch changes only through its pull request, its check and its review (its rulesets), so this is not blocked; ${lower}`,
+      };
+    }
+    if (level === "admin") throw this.adminBlocked();
+    if (level !== undefined) {
+      return { status: "warn", detail: `${level}: not a value this check knows (read, none, write, admin): treat it as write or more for ${core}; ${lower}` };
+    }
+    return {
+      status: "warn",
+      detail: `unknown: GitHub's answer for ${this.org} holds no default_repository_permission (it is returned to an owner's token): look at it by hand, because with write or admin every member may write to the instance's repositories; ${lower}`,
+    };
+  }
+
+  /** The organisation's OIDC subject claim keys, or null for GitHub's default (no template, or 404). */
+  private async orgSubjectTemplate(): Promise<string[] | null> {
+    if (this.orgSubject !== undefined) return this.orgSubject;
+    const t = await this.client.find(`${this.orgPath}/actions/oidc/customization/sub`);
+    const keys = isObject(t) && Array.isArray(own(t, "include_claim_keys")) ? (own(t, "include_claim_keys") as unknown[]).filter((k): k is string => typeof k === "string") : [];
+    this.orgSubject = keys.length ? keys : null;
+    return this.orgSubject;
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // teams
+  // ------------------------------------------------------------------------------------------
+
+  private teamMark(): string {
+    return `[saf-instance=${this.prefix}]`;
+  }
+
+  /** The platform team, or null; a team of that name without the instance's mark is an error. */
+  private async platformTeam(): Promise<{ id: number; slug: string } | null> {
+    const t = await this.client.find(`${this.orgPath}/teams/${seg(this.teamSlug)}`);
+    if (!isObject(t)) return null;
+    const id = num(t, "id");
+    const slug = str(t, "slug");
+    if (id === undefined || !slug) throw new CheckFailed([`team ${this.teamSlug}: unexpected answer.`]);
+    if (!(str(t, "description") ?? "").includes(this.teamMark())) {
+      throw new CheckFailed([
+        `the team ${this.teamSlug} exists without the instance's mark ${this.teamMark()} in its description: it isn't this instance's, and the instance never takes over a team. Rename it, or, if it is the instance's, add the mark to its description (GH-15).`,
+      ]);
+    }
+    return { id, slug };
+  }
+
+  async teams(): Promise<void> {
+    const product = this.inst.productName ?? "SAF";
+    let team: { id: number; slug: string } | null = null;
+    await this.step("team", `${this.org}/${this.teamSlug}`, async () => {
+      team = await this.platformTeam();
+      if (team) return { status: "ok", detail: String(team.id) };
+      return {
+        status: "create",
+        detail: "closed; GitHub makes you its maintainer",
+        change: async () => {
+          const created = await this.client.write("POST", `${this.orgPath}/teams`, {
+            name: this.teamSlug,
+            description: `${product} platform team of the instance ${this.prefix}: reviews platform-config and approves the platform's environments ${this.teamMark()}`,
+            privacy: "closed",
+          });
+          const id = num(created, "id");
+          const slug = str(created, "slug");
+          if (id === undefined || !slug) throw new CheckFailed(["creating the team returned no id."]);
+          team = { id, slug };
+        },
+      };
+    });
+    this.result.team = team;
+    const people = this.inst.scm.github?.people ?? instanceDefault<string>("$defs/scm/properties/github/properties/people");
+    await this.step("members", `${this.org}/${this.teamSlug}: ${people}`, async () => {
+      const approvers = this.inst.approvals?.platformTeam;
+      const group = approvers ? `${approvers.displayName ?? ""} ${approvers.objectId}`.trim() : "approvals.platformTeam";
+      if (people !== "manual") {
+        return {
+          status: "warn",
+          detail: `link the team to the Entra group ${group} in its settings on GitHub (${people === "emu" ? "its identity provider group" : "team synchronization"}); not automated yet (ADR-0081 section 7, GH-10)`,
+        };
+      }
+      const t: { id: number; slug: string } | null = team;
+      if (!t) return { status: "warn", detail: "the team doesn't exist yet: you will be its only member; add the platform team's people on GitHub" };
+      const members = await this.client.list(`${this.orgPath}/teams/${seg(t.slug)}/members`);
+      const where = `${this.client.host.web}/orgs/${seg(this.org)}/teams/${seg(t.slug)}/members`;
+      // approvals.allowSelfApproval: one member is enough, because the bypass is the team itself (ADR-0081, amended 2026-12-05).
+      const self = this.selfApproval;
+      const count = `${members.length} member${members.length === 1 ? "" : "s"}`;
+      if (members.length < (self ? 1 : 2)) return { status: "warn", detail: `${count}: ${self ? "the team's members may merge without a review (approvals.allowSelfApproval), so add yourself or the platform team's people" : "a change needs a reviewer other than its author, so add the platform team's people"} (${where})` };
+      return { status: "ok", detail: `${count}, kept on GitHub${self && members.length === 1 ? "; one is enough with approvals.allowSelfApproval, because the team's members may merge pull requests without a review" : ""} (${where})` };
+    });
+  }
+
+  /** The platform team, or a CheckFailed telling to run the phase teams first. */
+  private async needTeam(): Promise<{ id: number; slug: string }> {
+    const t = await this.platformTeam();
+    if (!t) throw new CheckFailed([`the team ${this.teamSlug} doesn't exist: run the phase teams first.`]);
+    return t;
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // repositories
+  // ------------------------------------------------------------------------------------------
+
+  /** A repository of the instance by name, or null; one without the instance's mark is an error (GH-15). */
+  private async repository(name: string): Promise<GithubRepoRef | null> {
+    const r = await this.client.find(this.repoPath(name));
+    if (!isObject(r)) return null;
+    const id = num(r, "id");
+    if (id === undefined) throw new CheckFailed([`repository ${name}: unexpected answer.`]);
+    const values = await this.client.get(`${this.repoPath(name)}/properties/values`);
+    const mark = Array.isArray(values) ? values.find((v) => str(v, "property_name") === githubInstanceProperty()) : undefined;
+    const value = isObject(mark) ? own(mark, "value") : undefined;
+    if (value !== this.prefix) {
+      throw new CheckFailed([
+        `the repository ${this.org}/${name} exists with ${typeof value === "string" ? `${githubInstanceProperty()}=${value}` : `no ${githubInstanceProperty()}`}, not ${githubInstanceProperty()}=${this.prefix}: it isn't this instance's, and the instance never takes over a repository. Rename or delete it, or choose another naming.prefix (ADR-0081 section 3, GH-15).`,
+      ]);
+    }
+    if (own(r, "archived") === true) throw new CheckFailed([`the repository ${this.org}/${name} is archived: unarchive it first.`]);
+    return { id, name: str(r, "name") ?? name, defaultBranch: str(r, "default_branch") ?? "main", visibility: str(r, "visibility") ?? "unknown" };
+  }
+
+  /** The repository row: created private and marked at once, or an existing marked one read. */
+  private async ensureRepository(name: string, role: string): Promise<void> {
+    await this.step("repository", `${this.org}/${name}`, async () => {
+      const found = await this.repository(name);
+      if (found) {
+        if (found.visibility !== "private") return { status: "warn", detail: `visibility ${found.visibility}: the instance's platform repositories are private (its settings, General)` };
+        return { status: "ok", detail: `${found.id}, marked ${githubInstanceProperty()}=${this.prefix}` };
+      }
+      return {
+        status: "create",
+        detail: `private, marked ${githubInstanceProperty()}=${this.prefix} at once: ${role}`,
+        change: async () => {
+          await this.client.write("POST", `${this.orgPath}/repos`, {
+            name,
+            description: role,
+            visibility: "private",
+            has_issues: false,
+            has_projects: false,
+            has_wiki: false,
+            auto_init: false,
+          });
+          try {
+            await this.client.write("PATCH", `${this.orgPath}/properties/values`, {
+              repository_names: [name],
+              properties: [{ property_name: githubInstanceProperty(), value: this.prefix }],
+            });
+          } catch (e) {
+            if (!(e instanceof CheckFailed)) throw e;
+            throw new CheckFailed([
+              `created ${name}, but marking it failed (${e.problems.join(" ")}): an owner sets ${githubInstanceProperty()}=${this.prefix} on it (its settings, Custom properties) before the next run, which otherwise stops on it.`,
+            ]);
+          }
+        },
+      };
+    });
+  }
+
+  /**
+   * Allows auto-merge on platform-config (a repository setting, never the organisation's): the portal App turns it on
+   * for each request's pull request, so the platform team's approving review is the only step (ADR-0083 section 5).
+   * TODO(verify) GH-27: PATCH /repos/{owner}/{repo} with allow_auto_merge, and that the App's graphql call needs no more.
+   */
+  private async autoMerge(repoName: string): Promise<void> {
+    await this.step("auto-merge", `${repoName}: allow auto-merge`, async () => {
+      const repo = await this.repository(repoName);
+      const why = "the portal App turns on auto-merge on a request's pull request, so the review is the only step (ADR-0083 section 5, GH-27)";
+      const change = async (): Promise<void> => {
+        await this.client.write("PATCH", this.repoPath(repoName), { allow_auto_merge: true });
+      };
+      if (!repo) return { status: "create", detail: `after the repository: ${why}`, change };
+      const now = await this.client.get(this.repoPath(repoName));
+      if (isObject(now) && own(now, "allow_auto_merge") === true) return { status: "ok", detail: why };
+      return { status: "update", detail: `off -> on: ${why}`, change };
+    });
+  }
+
+  /** The platform team's role on a repository: read (pull) or write (push). */
+  private async teamAccess(repoName: string, role: "read" | "write", why: string): Promise<void> {
+    await this.step("team-access", `${this.teamSlug} on ${repoName}: ${role}`, async () => {
+      const team = await this.needTeam();
+      const repo = await this.repository(repoName);
+      const permission = role === "read" ? "pull" : "push";
+      const change = async (): Promise<void> => {
+        await this.client.write("PUT", `${this.orgPath}/teams/${seg(team.slug)}/repos/${seg(this.org)}/${seg(repoName)}`, { permission });
+      };
+      if (!repo) return { status: "create", detail: `after the repository: ${why}`, change };
+      const repos = await this.client.list(`${this.orgPath}/teams/${seg(team.slug)}/repos`);
+      const hit = repos.find((r) => num(r, "id") === repo.id);
+      const now = isObject(hit) ? str(hit, "role_name") : undefined;
+      if (now === role) return { status: "ok", detail: why };
+      return { status: now ? "update" : "create", detail: `${now ? `${now} -> ` : ""}${role}: ${why}`, change };
+    });
+  }
+
+  /** approvals.allowSelfApproval: the single-operator switch (ADR-0034). */
+  private get selfApproval(): boolean {
+    return this.inst.approvals?.allowSelfApproval ?? instanceDefault<boolean>("properties/approvals/properties/allowSelfApproval");
+  }
+
+  /**
+   * The platform team's ID as the review ruleset's bypass actor, only with approvals.allowSelfApproval. Without the
+   * team (it doesn't exist yet, or isn't the instance's) there is no bypass, and `note` says why: never a failure that
+   * would leave the branch less protected.
+   */
+  private async bypassTeam(): Promise<{ id?: number; note?: string }> {
+    if (!this.selfApproval) return {};
+    try {
+      const t = await this.platformTeam();
+      return t ? { id: t.id } : { note: `the team ${this.teamSlug} doesn't exist yet` };
+    } catch (e) {
+      if (!(e instanceof CheckFailed)) throw e;
+      return { note: e.problems.join(" ") };
+    }
+  }
+
+  /** A repository ruleset of the instance: created, or updated when it lacks what the platform owns. */
+  private async ensureRuleset(repoName: string, name: string, body: () => Promise<RulesetBody>, why: string, verify = "GH-32"): Promise<Item> {
+    return this.step("ruleset", `${repoName}: ${name}`, async () => {
+      const desired = await body();
+      const repo = await this.repository(repoName);
+      // Fail closed: what GitHub answers to a write is what it stored. A rule or condition it dropped, or changed, is a
+      // failed row, so the phase exits non-zero (instance.sh core pushes no tag) and the ruleset isn't taken as in place.
+      // An answer without the bypass list says nothing about it: only the other parts are compared.
+      const confirm = (answer: unknown): void => {
+        if (!isObject(answer)) throw new CheckFailed([`GitHub's answer to writing ${name} holds no ruleset: treat it as not in place, look at it on GitHub and run the phase again.`]);
+        const { differs } = rulesetDrift(desired, answer);
+        if (differs.length) throw new CheckFailed([`GitHub stored ${name} differently from what was sent (${differs.join(", ")} differ in its answer): treat it as not in place, look at it on GitHub and run the phase again.`]);
+      };
+      const create = async (): Promise<void> => {
+        confirm(await this.client.write("POST", `${this.repoPath(repoName)}/rulesets`, desired));
+      };
+      if (!repo) return { status: "create", detail: `after the repository: ${why}`, change: create };
+      const list = await this.client.list(`${this.repoPath(repoName)}/rulesets`, { includes_parents: "false" });
+      const hit = list.find((r) => str(r, "name") === name && str(r, "source_type") !== "Organization");
+      const id = num(hit, "id");
+      if (id === undefined) return { status: "create", detail: why, change: create };
+      const actual = obj(await this.client.get(`${this.repoPath(repoName)}/rulesets/${id}`));
+      const { differs, bypassUnknown } = rulesetDrift(desired, actual);
+      const unknown = `its bypass list wasn't returned (GitHub returns it only to a reader with write access to the ruleset), so whether anyone may bypass it is unknown; Verify in sandbox: ${verify}`;
+      if (!differs.length && bypassUnknown) return { status: "warn", detail: `${unknown}: ${why}` };
+      if (!differs.length) return { status: "ok", detail: why };
+      return {
+        status: "update",
+        detail: `${differs.join(", ")} differ: ${why}${bypassUnknown ? `; ${unknown}` : ""}`,
+        change: async () => {
+          confirm(await this.client.write("PUT", `${this.repoPath(repoName)}/rulesets/${id}`, desired));
+        },
+      };
+    });
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // core (ADR-0067 on GitHub)
+  // ------------------------------------------------------------------------------------------
+
+  async core(): Promise<void> {
+    const name = githubCoreRepository(this.prefix);
+    await this.ensureRepository(name, "The instance's copy of core: the release tags its workflows call (ADR-0067).");
+    await this.step("actions-access", `${name}: organization`, async () => {
+      const repo = await this.repository(name);
+      const change = async (): Promise<void> => {
+        await this.client.write("PUT", `${this.repoPath(name)}/actions/permissions/access`, { access_level: "organization" });
+      };
+      const why = "the organisation's repositories may call its reusable workflows (GH-3)";
+      if (!repo) return { status: "create", detail: `after the repository: ${why}`, change };
+      const level = str(await this.client.get(`${this.repoPath(name)}/actions/permissions/access`), "access_level");
+      if (level === "organization") return { status: "ok", detail: why };
+      return { status: "update", detail: `${String(level)} -> organization: ${why}`, change };
+    });
+    await this.teamAccess(name, "read", "the platform team reads the releases its instance runs");
+    // Two rulesets on every tag (ADR-0081, amended 2026-12-05), both before the first tag: instance.sh core pushes the
+    // tag only when this phase has no failed or blocked row, so a ruleset that can't be written, or that GitHub stores
+    // differently, stops it. The immutability comes first: its ruleset has no bypass and the creation one's failure never
+    // touches it; the creation one's failure leaves nothing created, and the other way round.
+    await this.ensureRuleset(name, githubCoreTagsRuleset(this.prefix), async () => coreTagsRuleset(this.prefix), "every tag: no deletion, update or force push, and no bypass, an owner's included (Verify in sandbox: GH-33)", "GH-33");
+    await this.ensureRuleset(
+      name,
+      githubCoreTagCreationRuleset(this.prefix),
+      async () => coreTagCreationRuleset(this.prefix),
+      "every tag: only an organisation owner creates one, whatever write access a member, a role, an App or a grant gives (Verify in sandbox: GH-33)",
+      "GH-33",
+    );
+    const repo = await this.repository(name).catch((e: unknown) => {
+      if (e instanceof CheckFailed) return null;
+      throw e;
+    });
+    const version = this.inst.coreVersion;
+    const tag = repo ? await this.client.find(`${this.repoPath(name)}/git/ref/tags/${seg(version)}`, {}, [409]) : undefined;
+    const tags = isObject(tag) && str(tag, "ref") === `refs/tags/${version}` ? [version] : [];
+    this.result.core = { repository: repo, cloneUrl: `${this.client.host.web}/${seg(this.org)}/${seg(name)}.git`, tags };
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // config
+  // ------------------------------------------------------------------------------------------
+
+  private async fileAt(repoName: string, path: string, ref: string): Promise<Buffer | null> {
+    const f = await this.client.find(`${this.repoPath(repoName)}/contents/${path.split("/").map(seg).join("/")}`, { ref });
+    if (f === undefined) return null;
+    const content = str(f, "content");
+    if (str(f, "encoding") !== "base64" || content === undefined) throw new CheckFailed([`${path}: no base64 content in the answer.`]);
+    return Buffer.from(content.replace(/\s/g, ""), "base64");
+  }
+
+  async config(): Promise<void> {
+    if (!this.instancePath) throw new CheckFailed(["internal: --phase config needs the instance file."]);
+    const file = this.instancePath;
+    const local = readFileSync(file);
+    const name = githubPlatformConfigRepository(this.prefix);
+    const branch = platformConfigDefaultBranch(this.inst);
+    await this.ensureRepository(name, "The instance's platform-config: instance.yaml and every app's definition (ADR-0081).");
+    await this.step("seed", `${name}: ${branch}`, async () => {
+      const team = await this.needTeam();
+      // What `platform generate` writes for a GitHub instance without apps (the validation workflow, the code owners,
+      // the AI guide), so the first pull request's `generate --check` passes (US16.09).
+      const generated = [...renderGenerated(this.inst, [])];
+      const owners = Buffer.from(renderGithubCodeOwners(this.inst));
+      const repo = await this.repository(name);
+      const never = "this phase never pushes to a repository with commits";
+      const seed = {
+        status: "create" as const,
+        detail: `two commits on ${branch}: instance.yaml (${basename(file)}), then the ${generated.length} files of platform generate (the validation workflow, CODEOWNERS: ${team.slug} owns every file, the AI guide)`,
+        change: async (): Promise<void> => {
+          const now = await this.repository(name);
+          if (!now) throw new CheckFailed(["the repository doesn't exist (see the row above)."]);
+          if (now.defaultBranch !== branch) throw new CheckFailed([`a new repository's first branch is ${now.defaultBranch} (the organisation's default branch name), but instance.yaml says ${branch}: set scm.github.platformConfigDefaultBranch to ${now.defaultBranch}, or the organisation's default branch name to ${branch}.`]);
+          // A person may have pushed since the plan: never push over content.
+          if ((await this.branches(name)) > 0) throw new CheckFailed(["the repository has commits now: not seeded (this phase never pushes over content)."]);
+          await this.client.write("PUT", `${this.repoPath(name)}/contents/instance.yaml`, {
+            message: `Start platform-config: instance.yaml (core ${this.inst.coreVersion})\n\nPushed by platform github bootstrap --phase config (ADR-0081). Every later change is a pull request.`,
+            content: local.toString("base64"),
+          });
+          await this.commitFiles(name, branch, generated, `The files of platform generate (core ${this.inst.coreVersion})\n\nThe validation workflow, CODEOWNERS and the AI guide, pushed by platform github bootstrap --phase config (ADR-0081). Every later change is a pull request.`);
+        },
+      };
+      if (!repo || (await this.branches(name)) === 0) return seed;
+      if (repo.defaultBranch !== branch) throw new CheckFailed([`${name}'s default branch is ${repo.defaultBranch}, but instance.yaml says ${branch} (scm.github.platformConfigDefaultBranch): make them equal first.`]);
+      const remote = await this.fileAt(name, "instance.yaml", branch);
+      if (!remote) return { status: "warn", detail: `no instance.yaml on ${branch}: add it through a pull request (${never})` };
+      if (!remote.equals(local)) return { status: "warn", detail: `instance.yaml on ${branch} differs from ${basename(file)}: change it through a pull request (${never})` };
+      const ownersNow = await this.fileAt(name, ".github/CODEOWNERS", branch);
+      if (!ownersNow || !ownersNow.equals(owners)) return { status: "warn", detail: `.github/CODEOWNERS on ${branch} isn't what platform generate writes ("* @${this.org}/${team.slug}"): change it through a pull request (${never})` };
+      return { status: "ok", detail: `instance.yaml equals ${basename(file)}; the platform team owns every file` };
+    });
+    await this.teamAccess(name, "write", "the platform team reviews and merges; code owners need write");
+    await this.autoMerge(name);
+    await this.step("oidc", `${name}: OIDC subject`, async () => {
+      const keys = await this.orgSubjectTemplate();
+      if (!keys) return { status: "ok", detail: "GitHub's default (the organisation has no template)" };
+      const repo = await this.repository(name);
+      const change = async (): Promise<void> => {
+        await this.client.write("PUT", `${this.repoPath(name)}/actions/oidc/customization/sub`, { use_default: true });
+      };
+      const why = "GitHub's default, which the instance's federated credentials match, not the organisation's template (GH-1)";
+      if (!repo) return { status: "create", detail: `after the repository: ${why}`, change };
+      const now = await this.client.find(`${this.repoPath(name)}/actions/oidc/customization/sub`);
+      if (isObject(now) && own(now, "use_default") === true) return { status: "ok", detail: why };
+      return { status: "update", detail: why, change };
+    });
+    // Two rulesets (ADR-0081, amended 2026-12-05), the review's first. An instance made with one ruleset (review and
+    // pull request together) converges with `create` of the review ruleset, then `update` of the old one, which drops
+    // its review count to 0 only once the review ruleset is in place and matches: until then the old one keeps the
+    // review itself, so the default branch never has a moment without it, and a deleted review ruleset that can't be
+    // recreated puts the review back into the old one (fail closed). Both rulesets apply and the stricter wins.
+    const bypass = await this.bypassTeam();
+    const review = await this.ensureRuleset(
+      name,
+      githubPlatformConfigReviewRuleset(this.prefix),
+      async () => platformConfigReviewRuleset(this.prefix, bypass.id),
+      `the default branch: the platform team's review (code owners, nobody approves their own last push); ${bypass.id !== undefined ? "the platform team may bypass it for pull requests (approvals.allowSelfApproval), and only it" : "no bypass"}`,
+    );
+    // In a plan, the review ruleset is taken as made (the plan says what apply does); in apply, as it turned out.
+    const reviewPlaced = review.status === "ok" || (this.apply ? review.result === "done" : review.status === "create" || review.status === "update");
+    await this.ensureRuleset(
+      name,
+      githubPlatformConfigRuleset(this.prefix),
+      async () => platformConfigRuleset(this.prefix, await this.actionsAppId(), reviewPlaced),
+      `the default branch: a pull request that passes the check ${VALIDATION_CHECK}, no deletion or force push, no bypass${reviewPlaced ? "" : `; asks for the review itself until ${githubPlatformConfigReviewRuleset(this.prefix)} is in place`}`,
+    );
+    if (this.selfApproval) {
+      this.items.push({
+        status: "warn",
+        kind: "approvals",
+        name: "approvals.allowSelfApproval is true",
+        detail:
+          bypass.id !== undefined
+            ? `members of the platform team may merge any pull request into ${name}'s default branch without a review: their own, another person's or the portal's, but only as a pull request (Verify in sandbox: GH-32): only for an instance one person runs alone`
+            : `${bypass.note}: run the phase teams first; until then ${githubPlatformConfigReviewRuleset(this.prefix)} has no bypass and the review is required of everyone`,
+      });
+    }
+    const repo = await this.repository(name).catch((e: unknown) => {
+      if (e instanceof CheckFailed) return null;
+      throw e;
+    });
+    this.result.config = { repository: repo };
+  }
+
+  /**
+   * One commit of `files` on `branch`, on top of its head: a tree with the files' text on the head's tree, the commit,
+   * then the branch moved to it, never forced (a branch that moved meanwhile refuses the update).
+   */
+  private async commitFiles(repoName: string, branch: string, files: [string, string][], message: string): Promise<void> {
+    const base = this.repoPath(repoName);
+    const ref = await this.client.get(`${base}/git/ref/heads/${branch.split("/").map(seg).join("/")}`);
+    const head = str(own(obj(ref), "object"), "sha");
+    if (!head) throw new CheckFailed([`${repoName} has no ${branch} to commit on.`]);
+    const tree = str(own(obj(await this.client.get(`${base}/git/commits/${head}`)), "tree"), "sha");
+    const newTree = str(
+      await this.client.write("POST", `${base}/git/trees`, { base_tree: tree, tree: files.map(([path, content]) => ({ path, mode: "100644", type: "blob", content })) }),
+      "sha",
+    );
+    const commit = str(await this.client.write("POST", `${base}/git/commits`, { message, tree: newTree, parents: [head] }), "sha");
+    if (!newTree || !commit) throw new CheckFailed(["GitHub answered no tree or commit for the generated files."]);
+    await this.client.write("PATCH", `${base}/git/refs/heads/${branch.split("/").map(seg).join("/")}`, { sha: commit, force: false });
+  }
+
+  /** How many branches a repository has, up to one: 0 for an empty repository. */
+  private async branches(name: string): Promise<number> {
+    const b = await this.client.find(`${this.repoPath(name)}/branches`, { per_page: "1" }, [409]);
+    return Array.isArray(b) ? b.length : 0;
+  }
+
+  private actionsId: number | undefined;
+  /** GitHub Actions' App ID (the integration of the required check), from GitHub's public apps. */
+  private async actionsAppId(): Promise<number> {
+    if (this.actionsId !== undefined) return this.actionsId;
+    const id = num(await this.client.get("/apps/github-actions"), "id");
+    if (id === undefined) throw new CheckFailed(["GET /apps/github-actions returned no id."]);
+    this.actionsId = id;
+    return id;
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // environments
+  // ------------------------------------------------------------------------------------------
+
+  async environments(): Promise<void> {
+    // With the base permission admin the phase writes nothing: it is the one that makes the provisioning identity's
+    // credential usable (the variables), and any member could then change the environments' reviewers and branches.
+    if (this.baseLevel === "admin") {
+      await this.step("base-permission", `${this.org}: base permission`, async () => {
+        throw this.adminBlocked();
+      });
+      return;
+    }
+    const repoName = githubPlatformConfigRepository(this.prefix);
+    const branch = platformConfigDefaultBranch(this.inst);
+    const self = this.selfApproval;
+    // reviewers: the platform team approves (the deploy job; Entra changes with separate), or nobody (the plan job, which
+    // only previews). identity: the environment whose provisioning identity the job signs in as (its variables).
+    const names: { name: string; why: string; reviewers: boolean; identity?: string }[] = [];
+    for (const e of instanceEnvironmentsOrdered(this.inst)) {
+      names.push({ name: githubPlatformPlanEnvironment(e.name), why: `the plan of the platform workflow of ${e.name}: no review, it only previews (ADR-0043)`, reviewers: false, identity: e.name });
+      names.push({ name: githubPlatformEnvironment(e.name), why: `the platform workflow of ${e.name} (ADR-0043)`, reviewers: true, identity: e.name });
+      if (entraChangesMode(this.inst) === "separate") names.push({ name: githubEntraEnvironment(e.name), why: `Entra changes in ${e.name} (approvals.entraChanges separate, ADR-0051)`, reviewers: true });
+    }
+    if (self) this.items.push({ status: "warn", kind: "approvals", name: "approvals.allowSelfApproval is true", detail: "whoever starts a run may approve it: only for an instance one person runs alone" });
+    for (const n of names) {
+      const path = `${this.repoPath(repoName)}/environments/${seg(n.name)}`;
+      await this.step("environment", `${repoName}: ${n.name}`, async () => {
+        const team = await this.needTeam();
+        const desired = {
+          wait_timer: 0,
+          prevent_self_review: n.reviewers && !self,
+          reviewers: n.reviewers ? [{ type: "Team", id: team.id }] : [],
+          deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+        };
+        const change = async (): Promise<void> => {
+          await this.client.write("PUT", path, desired);
+        };
+        const why = n.reviewers ? `${team.slug} reviews${self ? "" : ", never one's own run"}; ${n.why}` : n.why;
+        const repo = await this.repository(repoName);
+        if (!repo) throw new CheckFailed([`${repoName} doesn't exist: run the phase config first.`]);
+        const env = await this.client.find(path);
+        if (!isObject(env)) return { status: "create", detail: why, change };
+        const rules = Array.isArray(own(env, "protection_rules")) ? (own(env, "protection_rules") as unknown[]) : [];
+        const reviewRule = rules.find((r) => str(r, "type") === "required_reviewers");
+        const reviewers = isObject(reviewRule) && Array.isArray(own(reviewRule, "reviewers")) ? (own(reviewRule, "reviewers") as unknown[]) : [];
+        const diffs: string[] = [];
+        const onlyTeam = reviewers.length === 1 && str(reviewers[0], "type") === "Team" && num(own(obj(reviewers[0]), "reviewer"), "id") === team.id;
+        if (n.reviewers ? !onlyTeam : reviewers.length > 0) diffs.push("reviewers");
+        if (n.reviewers && (!isObject(reviewRule) || own(reviewRule, "prevent_self_review") !== !self)) diffs.push("self-review");
+        if (!holds(desired.deployment_branch_policy, own(env, "deployment_branch_policy"))) diffs.push("deployment branches");
+        if (rules.some((r) => str(r, "type") === "wait_timer" && num(r, "wait_timer") !== 0)) diffs.push("wait timer");
+        // TODO(verify) GH-17: whether the API sets can_admins_bypass; until then a person turns it off.
+        const bypass = n.reviewers && own(env, "can_admins_bypass") === true ? "; administrators may bypass its review: turn that off in the environment's settings on GitHub" : "";
+        if (diffs.length) return { status: "update", detail: `${diffs.join(", ")} differ: ${why}${bypass}`, change };
+        if (bypass) return { status: "warn", detail: `${why}${bypass}` };
+        return { status: "ok", detail: why };
+      });
+      await this.step("branch-policy", `${repoName}: ${n.name}: ${branch}`, async () => {
+        const policies = await this.client.find(`${path}/deployment-branch-policies`, { per_page: "100" });
+        const list = isObject(policies) && Array.isArray(own(policies, "branch_policies")) ? (own(policies, "branch_policies") as unknown[]) : [];
+        const wanted = list.find((p) => str(p, "name") === branch && (str(p, "type") ?? "branch") === "branch");
+        const extra = list.filter((p) => p !== wanted);
+        const why = `deployments from ${branch} only`;
+        if (wanted && !extra.length) return { status: "ok", detail: why };
+        return {
+          status: wanted ? "update" : "create",
+          detail: extra.length ? `remove ${extra.map((p) => `${str(p, "type") ?? "branch"} ${String(str(p, "name"))}`).join(", ")}: ${why}` : why,
+          change: async () => {
+            if (!wanted) await this.client.write("POST", `${path}/deployment-branch-policies`, { name: branch, type: "branch" });
+            for (const p of extra) {
+              const id = num(p, "id");
+              if (id !== undefined) await this.client.write("DELETE", `${path}/deployment-branch-policies/${id}`);
+            }
+          },
+        };
+      });
+      if (n.identity) await this.environmentVariables(repoName, n.name, n.identity);
+    }
+    // ADR-0051 on GitHub: with approvals.entraChanges pullRequest the reviewed pull request approves Entra changes, so
+    // a platform-entra-{env} left from separate goes, once platform-config's ruleset asks for the platform team's
+    // review (as Azure DevOps removes the Approval check of sc-platform-entra only once that policy exists).
+    if (entraChangesMode(this.inst) === "pullRequest") {
+      for (const e of instanceEnvironmentsOrdered(this.inst)) {
+        const name = githubEntraEnvironment(e.name);
+        const path = `${this.repoPath(repoName)}/environments/${seg(name)}`;
+        if (!(await this.repository(repoName).catch(() => null))) continue;
+        if (!isObject(await this.client.find(path))) continue;
+        await this.step("environment", `${repoName}: ${name}`, async () => {
+          if (!(await this.reviewRequired(repoName))) {
+            throw new CheckFailed([`${name} is left from approvals.entraChanges separate, and ${githubPlatformConfigReviewRuleset(this.prefix)} doesn't require the platform team's review yet: run the phase config first, so the reviewed pull request can approve Entra changes (ADR-0051).`]);
+          }
+          return {
+            status: "extra",
+            detail: "remove: with approvals.entraChanges pullRequest the reviewed pull request approves Entra changes (ADR-0051)",
+            change: async () => {
+              await this.client.write("DELETE", path);
+            },
+          };
+        });
+      }
+    }
+  }
+
+  /**
+   * The variables of a platform environment (ADR-0081 section 6): the client ID of `env`'s provisioning identity and
+   * its tenant and subscription, from that environment's bootstrap outputs, which azure/login of core's platform
+   * workflow reads. Not secrets: the identity signs in only through its federated credential.
+   */
+  private async environmentVariables(repoName: string, environment: string, env: string): Promise<void> {
+    const path = `${this.repoPath(repoName)}/environments/${seg(environment)}/variables`;
+    await this.step("variables", `${repoName}: ${environment}: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID`, async () => {
+      const outputs = this.identities[env];
+      if (!outputs) throw new CheckFailed([`no bootstrap outputs of ${env} (--identities ${env}=<file>): run instance.sh bootstrap ${env} --apply first.`]);
+      const want: Record<string, string> = {
+        AZURE_CLIENT_ID: outputs.provisioningIdentity.clientId,
+        AZURE_TENANT_ID: outputs.tenantId,
+        AZURE_SUBSCRIPTION_ID: outputs.subscriptionId,
+      };
+      const exists = isObject(await this.client.find(`${this.repoPath(repoName)}/environments/${seg(environment)}`));
+      const now: Record<string, string | undefined> = {};
+      if (exists) for (const k of Object.keys(want)) now[k] = str(await this.client.find(`${path}/${k}`), "value");
+      const todo = Object.keys(want).filter((k) => now[k] !== want[k]);
+      const why = `${outputs.provisioningIdentity.name} in subscription ${outputs.subscriptionId}`;
+      if (!todo.length) return { status: "ok", detail: why };
+      return {
+        status: todo.some((k) => now[k] !== undefined) ? "update" : "create",
+        detail: `${todo.join(", ")}: ${why}`,
+        change: async () => {
+          for (const k of todo) {
+            if (now[k] === undefined) await this.client.write("POST", path, { name: k, value: want[k] });
+            else await this.client.write("PATCH", `${path}/${k}`, { name: k, value: want[k] });
+          }
+        },
+      };
+    });
+  }
+
+  /**
+   * Whether platform-config's review ruleset is in place exactly as the platform makes it (the review, active, on the
+   * default branch, and the bypass list it should have): a code owner's review of every change, for ADR-0051.
+   */
+  private async reviewRequired(repoName: string): Promise<boolean> {
+    const name = githubPlatformConfigReviewRuleset(this.prefix);
+    const list = await this.client.list(`${this.repoPath(repoName)}/rulesets`, { includes_parents: "false" });
+    const id = num(list.find((r) => str(r, "name") === name && str(r, "source_type") !== "Organization"), "id");
+    if (id === undefined) return false;
+    const actual = obj(await this.client.get(`${this.repoPath(repoName)}/rulesets/${id}`));
+    const drift = rulesetDrift(platformConfigReviewRuleset(this.prefix, (await this.bypassTeam()).id), actual);
+    return !drift.differs.length && !drift.bypassUnknown;
+  }
+
+  async run(phase: GithubBootstrapPhase): Promise<void> {
+    await this.resolve();
+    if (this.items.some((i) => i.status === "blocked")) return;
+    if (phase === "organization") await this.organization();
+    else if (phase === "teams") await this.teams();
+    else if (phase === "core") await this.core();
+    else if (phase === "config") await this.config();
+    else await this.environments();
+  }
+}
