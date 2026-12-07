@@ -1,0 +1,11 @@
+{
+  "description": "The platform pipeline of the platform environment (ADR-0084): the portal host; its service connection is sc-platform-provisioning and its Azure DevOps environment platform.",
+  "entry": "platform-environment.yml",
+  "parameters": {
+    "environment": "platform",
+    "hostEnvironment": "platform"
+  },
+  "expect": {
+    "stages": ["validate", "plan", "deploy"]
+  }
+}

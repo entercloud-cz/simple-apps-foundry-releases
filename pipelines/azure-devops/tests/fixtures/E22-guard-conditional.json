@@ -1,0 +1,11 @@
+{
+  "rule": "E22",
+  "description": "plan.sh calls plat_legacy_bootstrap_guard only in some runs.",
+  "patches": [
+    {
+      "file": "scripts/platform/plan.sh",
+      "find": "# 0. The convention never switches on an environment that exists (rule E22).\nplat_legacy_bootstrap_guard\n",
+      "replace": "# 0. The convention never switches on an environment that exists (rule E22).\nif [ \"${SAF_SKIP_LEGACY_GUARD:-}\" != true ]; then\n  plat_legacy_bootstrap_guard\nfi\n"
+    }
+  ]
+}

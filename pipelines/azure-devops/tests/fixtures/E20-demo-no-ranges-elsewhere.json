@@ -1,0 +1,11 @@
+{
+  "rule": "E20",
+  "description": "plan_demo() relies on the portal's step for the AzureFrontDoor.Backend ranges, which runs only in the portal host: a demo in another environment would get no ingress ranges.",
+  "patches": [
+    {
+      "file": "scripts/platform/plan.sh",
+      "find": "    plat_fd_ranges \"$portal_fd_ranges\"\n    plat_demo_inputs auto \"$out/demo-inputs.json\"\n",
+      "replace": "    plat_demo_inputs auto \"$out/demo-inputs.json\"\n"
+    }
+  ]
+}

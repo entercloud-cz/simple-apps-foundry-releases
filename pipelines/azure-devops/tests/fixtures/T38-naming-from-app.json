@@ -1,0 +1,11 @@
+{
+  "rule": "T38",
+  "description": "deploy.sh reads the environment's naming input from the app's manifest: the app's repository would choose its own resource group.",
+  "patches": [
+    {
+      "file": "scripts/deploy.sh",
+      "find": "saf_cli pipeline release-params --record \"$work/record.json\" --manifest \"$manifest\" --env \"$work/env.json\" --output \"$work/release.json\"\n",
+      "replace": "saf_cli pipeline release-params --record \"$work/record.json\" --manifest \"$manifest\" --env \"$work/env.json\" --output \"$work/release.json\"\napp_naming=\"$(jq -c '.environmentNaming' \"$manifest\")\"\n"
+    }
+  ]
+}

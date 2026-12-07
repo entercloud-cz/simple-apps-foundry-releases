@@ -1,0 +1,11 @@
+{
+  "rule": "T34",
+  "description": "A website's redeploy skips the check of the earlier run's artifacts.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "scripts/source-run.sh\" check\n",
+      "replace": "scripts/source-run.sh\" verify\n"
+    }
+  ]
+}

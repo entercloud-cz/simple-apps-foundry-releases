@@ -1,0 +1,22 @@
+{
+  "prefix": "contoso",
+  "environmentName": "nonprod",
+  "environmentNaming": {
+    "convention": "legacy",
+    "role": "apps",
+    "token": "nonprod"
+  },
+  "location": "westeurope",
+  "instanceIdentities": false,
+  "hostsApps": true,
+  "entraEnvironments": [],
+  "federation": {},
+  "instancePrincipals": {
+    "portal": "00000000-0000-0000-0000-00000000e102",
+    "entraProvisioning": "00000000-0000-0000-0000-00000000d101"
+  },
+  "github": null,
+  "githubFederation": null,
+  "managedBy": "SAF",
+  "tags": {}
+}

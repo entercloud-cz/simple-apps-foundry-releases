@@ -1,0 +1,11 @@
+{
+  "rule": "P29",
+  "description": "fd_dns_owner() ignores saf-instance, so another instance's record set with this app's saf-app and saf-env in a shared zone would be overwritten or deleted.",
+  "patches": [
+    {
+      "file": "scripts/provisioning/azure-post.sh",
+      "find": "      elif ($m | has(\"saf-instance\")) and $m[\"saf-instance\"] != $i then \"other\"\n      elif ($m[\"saf-app\"] // null) == null",
+      "replace": "      elif ($m[\"saf-app\"] // null) == null"
+    }
+  ]
+}

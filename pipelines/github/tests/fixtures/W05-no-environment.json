@@ -1,0 +1,11 @@
+{
+  "rule": "W05",
+  "description": "A sign-in job without an environment: the credential's subject names one.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "    environment: nonprod\n",
+      "replace": ""
+    }
+  ]
+}

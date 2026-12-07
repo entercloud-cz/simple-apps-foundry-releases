@@ -1,0 +1,11 @@
+{
+  "rule": "T33",
+  "description": "A website's publish fetches the Trivy DB for a library scan again.",
+  "patches": [
+    {
+      "file": "templates/stages/website-stage.yml",
+      "find": "                  - bash: bash \"$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-publish.sh\" scan\n",
+      "replace": "                  - bash: bash \"$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/trivy-db.sh\" fetch\n                    target:\n                      commands: restricted\n                  - bash: bash \"$PIPELINE_WORKSPACE/s/core/pipelines/azure-devops/scripts/website-publish.sh\" scan\n"
+    }
+  ]
+}

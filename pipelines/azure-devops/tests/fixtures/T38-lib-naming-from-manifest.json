@@ -1,0 +1,11 @@
+{
+  "rule": "T38",
+  "description": "release-lib.sh reads the naming input from a file other than instance-env's.",
+  "patches": [
+    {
+      "file": "scripts/release-lib.sh",
+      "find": "env_naming=\"$(jq -ce '.azureNames' \"$work/env.json\")\"",
+      "replace": "env_naming=\"$(jq -ce '.azureNames' \"$manifest\")\""
+    }
+  ]
+}

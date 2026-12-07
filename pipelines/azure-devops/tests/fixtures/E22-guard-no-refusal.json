@@ -1,0 +1,11 @@
+{
+  "rule": "E22",
+  "description": "plat_legacy_bootstrap_guard() reads the legacy bootstrap record but never stops the run when it exists.",
+  "patches": [
+    {
+      "file": "scripts/platform/plat-lib.sh",
+      "find": "  if [ -f \"$PLAT_DIR/legacy-bootstrap.json\" ]; then\n",
+      "replace": "  if false; then\n"
+    }
+  ]
+}

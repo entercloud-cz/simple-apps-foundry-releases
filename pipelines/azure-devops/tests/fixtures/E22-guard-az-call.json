@@ -1,0 +1,11 @@
+{
+  "rule": "E22",
+  "description": "plat_legacy_bootstrap_guard() reads the record with an az call of its own instead of plat_record.",
+  "patches": [
+    {
+      "file": "scripts/platform/plat-lib.sh",
+      "find": "  plat_record \"$legacy\" \"$PLAT_DIR/legacy-bootstrap.json\"\n",
+      "replace": "  az deployment sub show --name \"$legacy\" --output json --only-show-errors > \"$PLAT_DIR/legacy-bootstrap.json\" 2> /dev/null || true\n"
+    }
+  ]
+}

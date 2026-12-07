@@ -1,0 +1,48 @@
+{
+  "description": "The platform environment (ADR-0084: no network modes, the portal host) beside nonprod -> prod: its connection is sc-platform-provisioning, and it has a stage per environment like the others.",
+  "entry": "app-provisioning.yml",
+  "parameters": {
+    "environments": [
+      {
+        "name": "platform",
+        "kind": "prod",
+        "promoteFrom": ""
+      },
+      {
+        "name": "nonprod",
+        "kind": "nonprod",
+        "promoteFrom": ""
+      },
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": "nonprod"
+      }
+    ],
+    "hostEnvironment": "platform",
+    "scope": "changed",
+    "upgrade": "none"
+  },
+  "expect": {
+    "stages": [
+      "validate",
+      "plan",
+      "azure_platform",
+      "azure_nonprod",
+      "azure_prod",
+      "ado_resources",
+      "entra_plan",
+      "entra",
+      "azure_post_platform",
+      "azure_post_nonprod",
+      "azure_post_prod",
+      "ado_pipelines",
+      "registry_platform",
+      "registry_nonprod",
+      "report",
+      "record_platform",
+      "record_nonprod",
+      "record_prod"
+    ]
+  }
+}

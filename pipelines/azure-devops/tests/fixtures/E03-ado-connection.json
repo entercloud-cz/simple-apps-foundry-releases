@@ -1,0 +1,16 @@
+{
+  "rule": "E03",
+  "description": "The plan stage uses another platform connection than its environment's provisioning connection.",
+  "patches": [
+    {
+      "file": "templates/platform/stages/plan.yml",
+      "find": "              azureSubscription: ${{ replace(format('sc-platform-provisioning-{0}', parameters.environment), 'sc-platform-provisioning-platform', 'sc-platform-provisioning') }}\n",
+      "replace": "              azureSubscription: sc-platform-ado\n"
+    },
+    {
+      "file": "templates/platform/stages/plan.yml",
+      "find": "              SAF_SERVICE_CONNECTION: ${{ replace(format('sc-platform-provisioning-{0}', parameters.environment), 'sc-platform-provisioning-platform', 'sc-platform-provisioning') }}\n",
+      "replace": "              SAF_SERVICE_CONNECTION: sc-platform-ado\n"
+    }
+  ]
+}

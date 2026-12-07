@@ -1,0 +1,11 @@
+{
+  "rule": "W02",
+  "description": "pull_request_target runs with the base repository's rights on a fork's code.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "on:\n  workflow_call:\n",
+      "replace": "on:\n  pull_request_target:\n  workflow_call:\n"
+    }
+  ]
+}

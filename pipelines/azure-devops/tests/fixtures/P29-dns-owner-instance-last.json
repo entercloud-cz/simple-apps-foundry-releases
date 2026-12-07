@@ -1,0 +1,11 @@
+{
+  "rule": "P29",
+  "description": "fd_dns_owner() reads saf-instance only after saf-app and saf-env decided mine, so this app's record set under another instance's mark is mine.",
+  "patches": [
+    {
+      "file": "scripts/provisioning/azure-post.sh",
+      "find": "      elif ($m | has(\"saf-instance\")) and $m[\"saf-instance\"] != $i then \"other\"\n      elif ($m[\"saf-app\"] // null) == null and ($m[\"saf-env\"] // null) == null then \"unmarked\"\n      elif $m[\"saf-app\"] == $s and $m[\"saf-env\"] == $e then \"mine\" else \"other\" end' \"$1\"\n",
+      "replace": "      elif ($m[\"saf-app\"] // null) == null and ($m[\"saf-env\"] // null) == null then \"unmarked\"\n      elif $m[\"saf-app\"] == $s and $m[\"saf-env\"] == $e then \"mine\"\n      elif ($m | has(\"saf-instance\")) and $m[\"saf-instance\"] != $i then \"other\" else \"other\" end' \"$1\"\n"
+    }
+  ]
+}

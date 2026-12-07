@@ -1,0 +1,40 @@
+# The deploy event for the portal (ADR-0037): the last step of every deployment job `release`, after its
+# release-result artifact exists, so the portal can read it back. Included by deployment-finish.yml (an app's
+# deploy and promote stages, a website's live publish) and by a website's draft publish (website-stage.yml;
+# ADR-0080 amended 2026-11-30: the portal tells the owner about a failed draft, and records no deployment).
+#
+# Same service connection as the job's deploy step (the delivery identity), never the job token.
+# scripts/report.sh reads portal.clientId and portal.apiBaseUrl from instance.yaml and skips with one log line
+# when either is missing. It never fails the run: the script always exits 0, continueOnError covers a failed
+# login before it, and the timeout a portal that hangs (4 attempts of at most 30 s, waits 10/30/60 s).
+# succeededOrFailed(): a failed deploy is reported too, a canceled one is not (the portal's poll picks it up).
+# Rule T30.
+
+parameters:
+  - name: app
+    type: object
+  - name: environment
+    type: object
+
+steps:
+  - task: AzureCLI@2
+    displayName: Report the deploy to the portal
+    condition: succeededOrFailed()
+    continueOnError: true
+    timeoutInMinutes: 5
+    inputs:
+      azureSubscription: sc-${{ parameters.app.slug }}-${{ parameters.environment.name }}
+      scriptType: bash
+      scriptLocation: scriptPath
+      scriptPath: $(Pipeline.Workspace)/s/core/pipelines/azure-devops/scripts/report.sh
+      addSpnToEnvironment: false
+      useGlobalConfig: false
+      failOnStandardError: false
+      workingDirectory: $(Pipeline.Workspace)
+    env:
+      SAF_SLUG: ${{ parameters.app.slug }}
+      SAF_ENV_NAME: ${{ parameters.environment.name }}
+      SAF_SERVICE_CONNECTION: sc-${{ parameters.app.slug }}-${{ parameters.environment.name }}
+      SAF_JOB_STATUS: $(Agent.JobStatus)
+    target:
+      commands: restricted

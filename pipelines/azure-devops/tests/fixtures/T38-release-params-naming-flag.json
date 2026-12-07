@@ -1,0 +1,11 @@
+{
+  "rule": "T38",
+  "description": "release-params is handed a naming input on its command line instead of taking the record's and instance.yaml's.",
+  "patches": [
+    {
+      "file": "scripts/deploy.sh",
+      "find": "release-params --record \"$work/record.json\" --manifest \"$manifest\" --env \"$work/env.json\" --output \"$work/release.json\"",
+      "replace": "release-params --record \"$work/record.json\" --manifest \"$manifest\" --env \"$work/env.json\" --naming \"$SAF_NAMING\" --output \"$work/release.json\""
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "rule": "T13",
+  "description": "A website's publish installs packages with npm install (lifecycle scripts run).",
+  "patches": [
+    {
+      "file": "scripts/website-publish.sh",
+      "find": "    saf_pack_site \"$(jq -er '.output'",
+      "replace": "    npm install --no-audit --no-fund\n    saf_pack_site \"$(jq -er '.output'"
+    }
+  ]
+}

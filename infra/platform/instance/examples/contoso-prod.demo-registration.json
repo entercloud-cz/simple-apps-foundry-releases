@@ -1,0 +1,14 @@
+{
+  "prefix": "contoso",
+  "environmentName": "prod",
+  "environmentKind": "prod",
+  "hostNaming": {
+    "convention": "legacy",
+    "role": "apps",
+    "token": "prod"
+  },
+  "productName": "SAF",
+  "demoHostName": "demo.contoso.com",
+  "accessGroupId": "00000000-0000-0000-0000-00000000c201",
+  "tenantId": "00000000-0000-0000-0000-000000000001"
+}

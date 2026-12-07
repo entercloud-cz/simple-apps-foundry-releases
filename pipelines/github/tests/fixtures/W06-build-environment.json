@@ -1,0 +1,11 @@
+{
+  "rule": "W06",
+  "description": "The untrusted build job never runs in an environment.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "  build:\n    runs-on: ubuntu-24.04\n",
+      "replace": "  build:\n    environment: nonprod\n    runs-on: ubuntu-24.04\n"
+    }
+  ]
+}

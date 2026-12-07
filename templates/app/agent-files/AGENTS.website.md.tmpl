@@ -1,0 +1,111 @@
+# AGENTS.md — {{APP_NAME}}
+
+Instructions for any AI coding agent working on this website. `CLAUDE.md` and the other tool files
+point here. Two skills in `.agents/skills/` hold the details: load one before you work on its topic.
+
+## This website
+
+| | |
+|---|---|
+| Name | {{APP_NAME}} (`{{APP_SLUG}}`) |
+| Purpose | {{APP_DESCRIPTION}} |
+| Live address | {{WEBSITE_URL}} |
+| Draft address | {{WEBSITE_DRAFT_URL}} |
+| Branches | `draft` publishes the draft; `{{DEFAULT_BRANCH}}` publishes the live website |
+| Portal page | {{APP_PORTAL_URL}} |
+| Stack | {{STACK_LABEL}} (`{{STACK}}`) |
+| Agent files | template {{TEMPLATE_VERSION}}; repository created {{CREATED_DATE}} |
+
+A **public website**: anybody on the internet can read every file in `public/`, without signing in.
+It has no server: no sign-in, no forms that keep answers, no data, no secret values. Something that
+needs those is an app: tell the user to ask for one in the portal.
+
+## Who you work with
+
+The user may not be a developer: often someone from marketing, a team or an event who wants a good page.
+
+- Explain what you change in plain words, in the user's language. Before a larger change say in a
+  few bullets what you will do; after it, what changed and what the user should look at.
+- **Ask before anything hard to undo:** deleting pages or images, renaming pages people may have
+  bookmarked, rewriting git history, and publishing (a push to `{{DEFAULT_BRANCH}}`).
+- **Report in the user's terms.** Never leave the user with a missing tool, a command or an error
+  code they can't act on: say what it means for them and what, if anything, they need to do, in one
+  plain sentence.
+- Work in the repository and the terminal only. Never take over the user's screen, mouse, keyboard
+  or browser, and never use their stored credentials to call an API: pushing is the only way to publish.
+- File names, code comments and commit messages in English; the pages in the owner's language
+  (`lang` on every `<html>`). A clear commit message matters: the portal shows it for every publish.
+
+## Public content only (checked before every publish)
+
+1. **Only what is meant for the public.** No internal documents, customer or employee data, price
+   lists that aren't public, or anything the owner didn't say may be public. When in doubt, ask.
+2. **No secrets and no personal data.** No passwords, keys or tokens, not even "hidden" in JavaScript
+   (the platform's scan stops the publish). No private phone numbers or emails, no photos of people
+   who didn't agree.
+3. **Only web files**: pages, styles, scripts, images, fonts, PDFs, short videos. Never data files
+   (`.csv`, `.xlsx`, `.sql`), archives, keys or certificates. At most 50 MB a file, 500 MB in all.
+4. **No hidden files** in `public/` (names starting with `.`), except `.well-known/`.
+5. **Plain file names**: letters, digits, `-`, `_`, `.` (no spaces, no accents). They become addresses.
+6. **Nothing from other websites**: no fonts, scripts, styles, trackers or players loaded from
+   elsewhere. Analytics or cookies need the owner's decision and visitors' consent: ask first.
+7. `public/` holds **`index.html`** (the start page) and **`404.html`** (the page for an address the
+   website doesn't have) at its top.
+
+## The look
+
+The look is in `public/theme/theme.css` (the `--brand-*` variables): use them for every colour, font
+and corner. If that file starts with `PLACEHOLDERS`, the website brings its own brand: before you
+build pages, ask the owner for the logo, the brand colours and an existing website or brand guide to
+take the look from, then fill in the values. Load `website-look`.
+
+## Workflow: the draft first, then live
+
+1. Work on the branch `draft`: `git fetch origin`, then `git switch draft`, or `git switch -c draft`
+   when it doesn't exist yet.
+2. Commit with the user's OK and `git push origin draft`.
+3. About a minute later fetch the draft address to confirm the change landed (pages are `no-cache`,
+   so you see the new version), and tell the user the address to look at.
+4. When the user says "publish": `git push origin draft:{{DEFAULT_BRANCH}}`. If that is refused
+   because `{{DEFAULT_BRANCH}}` moved on (after a "go back" in the portal), `git fetch origin`,
+   `git merge origin/{{DEFAULT_BRANCH}}` into `draft`, push `draft`, then publish again.
+5. About a minute later fetch the live address to confirm, and tell the user.
+
+**When a publish fails**, the website doesn't change: it keeps the version from before. The
+website's page in the portal says why (so does `platform deploy status`, with a prompt for you).
+Fix it, push again, and tell the user in plain words what happened.
+
+## Commands (optional)
+
+| Task | Command |
+|---|---|
+| Install the platform CLI (once, and again when `.platform/cli-version` changes) | `{{PLATFORM_CLI_INSTALL}}` |
+| Check the website before a push | `platform check` |
+| Look at pages (desktop and phone screenshots of `public/`) | `platform preview` for the first page; another one with `--path events` (no leading slash) |
+
+Install the CLI yourself with exactly that command (version **{{PLATFORM_CLI_VERSION}}**; never by
+name from a public registry, never `npx`). If it isn't there and can't be installed, don't stop:
+push to `draft`. The platform runs the same checks before it publishes anything.
+
+## Never do this
+
+- Publish anything that isn't meant for the public, any personal data, or any secret.
+- Add pipeline files, cloud templates or deploy scripts, or upload files anywhere yourself.
+- Load fonts, scripts, styles or trackers from other websites.
+- Build a form that sends or stores data, a sign-in or a members-only page: that is an app.
+- Weaken `platform check`, or edit `.claude/skills/` (a copy of `.agents/skills/`).
+
+## Skills
+
+| Skill | Load when |
+|---|---|
+| `website-content` | pages, text, images, files, links, the 404 page, what may be published |
+| `website-look` | colours, fonts, the logo, layout, the theme, accessibility, the phone view |
+
+When `platform check` reports PC057, run `platform agent-files update`, show the user the diff and
+commit it with their OK.
+
+## Notes for this website
+
+<!-- app-notes:start — Add notes specific to this website below. The platform keeps this section when it updates AGENTS.md. -->
+<!-- app-notes:end -->

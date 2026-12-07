@@ -1,0 +1,11 @@
+{
+  "rule": "T35",
+  "description": "website-deploy.sh deletes with an account key instead of Entra ID.",
+  "patches": [
+    {
+      "file": "scripts/website-deploy.sh",
+      "find": "az storage blob delete --account-name \"$account\" --auth-mode login",
+      "replace": "az storage blob delete --account-name \"$account\" --account-key \"$key\""
+    }
+  ]
+}

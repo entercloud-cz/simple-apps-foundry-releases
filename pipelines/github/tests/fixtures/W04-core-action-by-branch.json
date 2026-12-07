@@ -1,0 +1,11 @@
+{
+  "rule": "W04",
+  "description": "Core's action at a branch, not at the instance's release tag: whatever is pushed there runs.",
+  "patches": [
+    {
+      "file": "@good/platform-config-validation.yml",
+      "find": "pipelines/github/actions/validation@v0.1.0",
+      "replace": "pipelines/github/actions/validation@main"
+    }
+  ]
+}

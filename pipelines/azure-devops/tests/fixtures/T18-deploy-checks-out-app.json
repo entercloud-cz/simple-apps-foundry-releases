@@ -1,0 +1,11 @@
+{
+  "rule": "T18",
+  "description": "An app's deploy job checks out the app repository.",
+  "patches": [
+    {
+      "file": "templates/stages/deploy.yml",
+      "find": "                - download: none\n",
+      "replace": "                - download: none\n                - checkout: app\n                  path: s/app\n                  fetchDepth: 1\n                  fetchTags: false\n                  submodules: false\n                  lfs: false\n                  persistCredentials: false\n                  target:\n                    commands: restricted\n"
+    }
+  ]
+}

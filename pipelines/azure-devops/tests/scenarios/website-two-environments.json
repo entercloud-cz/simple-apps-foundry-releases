@@ -1,0 +1,33 @@
+{
+  "description": "A website is published in exactly one environment.",
+  "variables": {
+    "Build.SourceBranch": "refs/heads/main"
+  },
+  "parameters": {
+    "app": {
+      "slug": "hotel-news",
+      "defaultBranch": "refs/heads/main",
+      "kind": "website"
+    },
+    "environments": [
+      {
+        "name": "nonprod",
+        "kind": "nonprod",
+        "promoteFrom": ""
+      },
+      {
+        "name": "prod",
+        "kind": "prod",
+        "promoteFrom": "nonprod"
+      }
+    ],
+    "action": "deliver",
+    "targetEnvironment": "none",
+    "sourceRunId": 0
+  },
+  "expect": {
+    "errors": [
+      "a website is published in exactly one environment"
+    ]
+  }
+}

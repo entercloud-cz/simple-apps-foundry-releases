@@ -1,0 +1,11 @@
+{
+  "rule": "P03",
+  "description": "The job decide uses only the host environment's provisioning connection.",
+  "patches": [
+    {
+      "file": "templates/provisioning/stages/plan.yml",
+      "find": "            displayName: Compare the Entra registrations with their records\n            condition: succeededOrFailed()\n            inputs:\n              azureSubscription: ${{ replace(format('sc-platform-provisioning-{0}', parameters.hostEnvironment), 'sc-platform-provisioning-platform', 'sc-platform-provisioning') }}\n",
+      "replace": "            displayName: Compare the Entra registrations with their records\n            condition: succeededOrFailed()\n            inputs:\n              azureSubscription: sc-platform-ado\n"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "rule": "W08",
+  "description": "An expression in run text is a script injection; values go through env.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "        run: bash \"$GITHUB_WORKSPACE/s/core/pipelines/azure-devops/scripts/scan.sh\"",
+      "replace": "        run: bash \"$GITHUB_WORKSPACE/s/core/pipelines/azure-devops/scripts/scan.sh\" \"${{ github.event.head_commit.message }}\""
+    }
+  ]
+}

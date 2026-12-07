@@ -1,0 +1,11 @@
+{
+  "rule": "T38",
+  "description": "release.bicepparam writes the environment's naming input as a literal instead of reading the release.",
+  "patches": [
+    {
+      "file": "@release.bicepparam",
+      "find": "param environmentNaming = release.environmentNaming",
+      "replace": "param environmentNaming = { convention: 'legacy', role: 'apps', token: environmentName }"
+    }
+  ]
+}

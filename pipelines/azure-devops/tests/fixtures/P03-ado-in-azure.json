@@ -1,0 +1,11 @@
+{
+  "rule": "P03",
+  "description": "An Azure stage may not use the ADO service connection.",
+  "patches": [
+    {
+      "file": "templates/provisioning/stages/azure.yml",
+      "find": "              azureSubscription: ${{ replace(format('sc-platform-provisioning-{0}', parameters.environment.name), 'sc-platform-provisioning-platform', 'sc-platform-provisioning') }}\n",
+      "replace": "              azureSubscription: sc-platform-ado\n"
+    }
+  ]
+}

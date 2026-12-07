@@ -1,0 +1,11 @@
+{
+  "rule": "W16",
+  "description": "The step names reads the names of another environment than the one this run's caller file gives.",
+  "patches": [
+    {
+      "file": ".github/workflows/saf-platform.yml",
+      "find": "        id: names\n        shell: bash\n        env:\n          SAF_ENV_NAME: ${{ needs.core.outputs.env }}",
+      "replace": "        id: names\n        shell: bash\n        env:\n          SAF_ENV_NAME: platform"
+    }
+  ]
+}

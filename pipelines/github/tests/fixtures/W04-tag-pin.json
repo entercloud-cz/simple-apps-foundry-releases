@@ -1,0 +1,11 @@
+{
+  "rule": "W04",
+  "description": "An action pinned by a tag can move under the pin.",
+  "patches": [
+    {
+      "file": "@good/delivery.yml",
+      "find": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "replace": "actions/checkout@v7"
+    }
+  ]
+}

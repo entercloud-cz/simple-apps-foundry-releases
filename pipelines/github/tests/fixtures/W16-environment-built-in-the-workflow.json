@@ -1,0 +1,11 @@
+{
+  "rule": "W16",
+  "description": "The deploy job's GitHub environment built in the workflow from the environment's name, not the CLI's name for it (the platform environment's is `platform`, not `platform-platform`).",
+  "patches": [
+    {
+      "file": ".github/workflows/saf-platform.yml",
+      "find": "    environment: ${{ needs.validate.outputs.deployEnvironment }}",
+      "replace": "    environment: platform-${{ needs.core.outputs.env }}"
+    }
+  ]
+}

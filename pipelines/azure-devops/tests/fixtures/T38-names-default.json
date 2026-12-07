@@ -1,0 +1,11 @@
+{
+  "rule": "T38",
+  "description": "names.bicepparam gives environmentNaming a default, so a missing value no longer fails loudly.",
+  "patches": [
+    {
+      "file": "@names.bicepparam",
+      "find": "var input = union({ networkMode: null,",
+      "replace": "var input = union({ environmentNaming: { convention: 'legacy', role: 'apps', token: 'prod' }, networkMode: null,"
+    }
+  ]
+}

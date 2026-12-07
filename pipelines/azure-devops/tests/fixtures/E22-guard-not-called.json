@@ -1,0 +1,11 @@
+{
+  "rule": "E22",
+  "description": "plan.sh never calls plat_legacy_bootstrap_guard, so a role-convention environment with a legacy bootstrap record is previewed and approved.",
+  "patches": [
+    {
+      "file": "scripts/platform/plan.sh",
+      "find": "plat_login_check\nsaf_bicep_pin_check\n# 0. The convention never switches on an environment that exists (rule E22).\nplat_legacy_bootstrap_guard\n",
+      "replace": "plat_login_check\nsaf_bicep_pin_check\n"
+    }
+  ]
+}

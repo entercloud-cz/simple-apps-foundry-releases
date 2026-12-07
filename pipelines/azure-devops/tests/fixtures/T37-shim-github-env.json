@@ -1,0 +1,11 @@
+{
+  "rule": "T37",
+  "description": "The shim never writes $GITHUB_ENV (ADR-0081 section 4).",
+  "patches": [
+    {
+      "file": "scripts/ci.sh",
+      "find": "      printf '%s=%s\\n' \"$1\" \"$2\" >> \"$GITHUB_OUTPUT\"\n",
+      "replace": "      printf '%s=%s\\n' \"$1\" \"$2\" >> \"$GITHUB_OUTPUT\"\n      printf '%s=%s\\n' \"$1\" \"$2\" >> \"$GITHUB_ENV\"\n"
+    }
+  ]
+}

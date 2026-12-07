@@ -1,0 +1,11 @@
+{
+  "rule": "E23",
+  "description": "plat_demo_remove() deletes a DNS record set by saf-app and saf-env only: another instance's record at the demo's host name in a shared zone would be deleted.",
+  "patches": [
+    {
+      "file": "scripts/platform/plat-lib.sh",
+      "find": "if $m[\"saf-app\"] == $a and $m[\"saf-env\"] == $e and (($m | has(\"saf-instance\") | not) or $m[\"saf-instance\"] == $i) then \"ours\" else \"other\" end')\"\n    rc=$?",
+      "replace": "if $m[\"saf-app\"] == $a and $m[\"saf-env\"] == $e then \"ours\" else \"other\" end')\"\n    rc=$?"
+    }
+  ]
+}

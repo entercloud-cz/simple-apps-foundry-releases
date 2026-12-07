@@ -1,0 +1,11 @@
+{
+  "rule": "E23",
+  "description": "plat_dns_guard() decides ours by saf-app and saf-env only: another instance's record set at this name, in a zone the instances share, would be overwritten.",
+  "patches": [
+    {
+      "file": "scripts/platform/plat-lib.sh",
+      "find": "      | if ($raw | length) != ($m | length) then \"other\" elif $m[\"saf-app\"] == $a and $m[\"saf-env\"] == $e and (($m | has(\"saf-instance\") | not) or $m[\"saf-instance\"] == $i) then \"ours\" else \"other\" end' \"$file\")\"\n",
+      "replace": "      | if ($raw | length) != ($m | length) then \"other\" elif $m[\"saf-app\"] == $a and $m[\"saf-env\"] == $e then \"ours\" else \"other\" end' \"$file\")\"\n"
+    }
+  ]
+}

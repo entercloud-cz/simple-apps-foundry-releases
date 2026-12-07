@@ -1,0 +1,11 @@
+{
+  "rule": "W16",
+  "description": "The job validate hands the plan's GitHub environment out as the deploy's, so the deploy job would run in the plan environment, which has no approval.",
+  "patches": [
+    {
+      "file": ".github/workflows/saf-platform.yml",
+      "find": "      deployEnvironment: ${{ steps.names.outputs.deployEnvironment }}",
+      "replace": "      deployEnvironment: ${{ steps.names.outputs.planEnvironment }}"
+    }
+  ]
+}
