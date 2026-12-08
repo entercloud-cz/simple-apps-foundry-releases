@@ -1,0 +1,178 @@
+/*
+ * The website's styles. Colours, fonts and the corner radius are --brand-* variables: the website's
+ * theme in /theme/theme.css (see the website-look skill). The defaults below keep a neutral look,
+ * the system font and the browser's light or dark colours, when the theme sets nothing. Style
+ * everything with the variables, never with hard-coded colours or fonts.
+ */
+
+/* Neutral defaults. :where() gives them no weight, so a theme's :root values always win. */
+:where(:root) {
+  color-scheme: light dark;
+  --brand-primary: LinkText;
+  --brand-on-primary: Canvas;
+  --brand-background: Canvas;
+  --brand-surface: Canvas;
+  --brand-text: CanvasText;
+  --brand-muted-text: color-mix(in srgb, CanvasText 70%, Canvas);
+  --brand-border: color-mix(in srgb, CanvasText 25%, Canvas);
+  --brand-accent: LinkText;
+  --brand-font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --brand-heading-font: var(--brand-font);
+  --brand-radius: 6px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:root {
+  font-family: var(--brand-font);
+  line-height: 1.6;
+}
+
+body {
+  margin: 0;
+  background: var(--brand-background);
+  color: var(--brand-text);
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--brand-heading-font);
+  line-height: 1.2;
+}
+
+a {
+  color: var(--brand-primary);
+}
+
+a:focus-visible,
+.button:focus-visible {
+  outline: 3px solid var(--brand-accent);
+  outline-offset: 2px;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+}
+
+.container {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 0 1rem;
+}
+
+.skip-link {
+  position: absolute;
+  left: -999px;
+  top: 0;
+  padding: 0.5rem 1rem;
+  background: var(--brand-surface);
+  color: var(--brand-text);
+}
+
+.skip-link:focus {
+  left: 1rem;
+  z-index: 10;
+}
+
+.site-header {
+  border-bottom: 1px solid var(--brand-border);
+  background: var(--brand-surface);
+}
+
+.site-header__inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 0.75rem;
+  padding-bottom: 0.75rem;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 600;
+  color: var(--brand-text);
+  text-decoration: none;
+}
+
+.nav {
+  display: flex;
+  gap: 1.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hero {
+  padding: 4rem 0 3rem;
+  background: var(--brand-surface);
+  border-bottom: 1px solid var(--brand-border);
+}
+
+.hero h1 {
+  margin: 0 0 1rem;
+  font-size: clamp(2rem, 5vw, 3rem);
+}
+
+.lead {
+  max-width: 60ch;
+  font-size: 1.2rem;
+  color: var(--brand-muted-text);
+}
+
+.section {
+  padding-top: 3rem;
+  padding-bottom: 3rem;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+}
+
+.card {
+  padding: 1.25rem;
+  border: 1px solid var(--brand-border);
+  border-radius: var(--brand-radius);
+  background: var(--brand-surface);
+}
+
+.card h3 {
+  margin-top: 0;
+}
+
+.button {
+  display: inline-block;
+  padding: 0.6rem 1.2rem;
+  border-radius: var(--brand-radius);
+  background: var(--brand-primary);
+  color: var(--brand-on-primary);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.site-footer {
+  padding: 2rem 0;
+  border-top: 1px solid var(--brand-border);
+  color: var(--brand-muted-text);
+}
+
+.not-found {
+  min-height: 50vh;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
