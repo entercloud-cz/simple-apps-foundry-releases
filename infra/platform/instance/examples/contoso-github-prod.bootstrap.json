@@ -1,0 +1,30 @@
+{
+  "prefix": "contoso",
+  "environmentName": "prod",
+  "environmentNaming": {
+    "convention": "legacy",
+    "role": "apps",
+    "token": "prod"
+  },
+  "location": "westeurope",
+  "instanceIdentities": true,
+  "hostsApps": true,
+  "entraEnvironments": [
+    "nonprod",
+    "prod"
+  ],
+  "federation": {},
+  "instancePrincipals": {},
+  "github": {
+    "appsImported": true
+  },
+  "githubFederation": {
+    "issuer": "https://token.actions.githubusercontent.com",
+    "organization": "contoso",
+    "ownerId": "100000001",
+    "platformConfig": "contoso-platform-config",
+    "platformConfigId": "200000002"
+  },
+  "managedBy": "SAF",
+  "tags": {}
+}

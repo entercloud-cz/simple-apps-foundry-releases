@@ -1,0 +1,383 @@
+# Core's platform workflow of ONE environment on a GitHub instance (ADR-0081 sections 4, 6 and 8; ADR-0043): the twin
+# of Azure DevOps' platform-environment.yml, with the same scripts (pipelines/shared/scripts/platform/*.sh). Never runs in core's
+# own repository: it is called (workflow_call) by an instance's platform-config, from the file `platform generate`
+# writes per environment, at the instance core's release tag:
+#
+#   on:
+#     push:                                       # a merge that changes this environment's inputs (ADR-0074)
+#       branches: [<default branch>]
+#       paths: [.github/workflows/<file>, pipelines/inputs/<inputs>, pipelines/inputs/core.json]
+#     workflow_dispatch: {}
+#   permissions: {}
+#   jobs:
+#     platform:
+#       uses: <org>/<prefix>-core/.github/workflows/saf-platform.yml@<coreVersion>
+#       permissions: { contents: read, id-token: write }
+#
+# The caller's file is platform.yml for the platform environment and platform-<env>.yml for an app environment (ADR-0084
+# section 1; `platform pipeline platform-names` says which, with its inputs file). It deploys infra/platform/environment.bicep
+# as platform-{prefix}-<env> with that environment's provisioning identity, after the platform team's review on the GitHub
+# environment of its deploy job, only when the plan finds a change; in the portal host (the platform environment) also
+# infra/platform/portal.bicep, and the hosted demo where it runs (ADR-0043, ADR-0079).
+#
+# Jobs ({stage}.{job}, the portal's run model, ADR-0081 section 9):
+#
+#   validate.core ──► validate.validate ──► plan.plan ──► deploy.deploy (only when the plan finds a change)
+#
+#   core      first the ref: a run from anything but platform-config's default branch fails here, before this job asks
+#             for a token and before any job signs in (US17.11; the environments' deployment branch policy is the second
+#             guard). Then this run's own commit of core, from the job's OIDC token (job_workflow_sha; audience
+#             saf-core, which no Azure credential accepts): the release tag fetched anonymously from the public
+#             releases repository (platform-config's pipelines/inputs/core.json) must be exactly that commit (ADR-0081
+#             section 4, open question 11). The environment comes from the caller's file name, which GitHub sets in GITHUB_WORKFLOW_REF:
+#             platform.yml is the platform environment, platform-<env>.yml another (never platform-platform.yml).
+#             Outputs the commit, the tag and the environment.
+#   validate  no credentials: first the platform CLI, built once for the run from this core and packed (artifact
+#             platform_cli, its SHA-256 the output cliSha256), before any step reads platform-config's data; then
+#             validate-run, instance.yaml, generate --check, the inputs (scripts/platform/validate.sh); then the names of
+#             this environment's deploy from `platform pipeline platform-names` (the caller's file must be the workflow it
+#             names): the GitHub environments of plan and deploy and their federated credentials. They are outputs,
+#             because a job's `environment` can only read a previous job's outputs (rule W16: no name is built in this
+#             file)
+#   plan      the plan environment (no reviewer), signs in as the environment's provisioning identity (the plan
+#             credential): roles gate, compare and what-if (plan.sh); output `changed` (decide.sh); artifact platform_plan
+#   deploy    the deploy environment (the platform team reviews; the deploy credential): deploy.sh with the approved
+#             plan; artifact platform_deploy
+#
+# The platform environment's names drop the doubled word (platform, platform-plan, github-platform, github-platform-plan);
+# an app environment's are platform-<env>, platform-<env>-plan, github-platform-<env>, github-platform-<env>-plan.
+#
+# Every job after `core` fetches core again and checks it against `core`'s commit, so all of them run exactly the core
+# the credential trusts. That fetch is inline, between `# >>> core fetch` and `# <<< core fetch`, and the same text in
+# every job (W22): it can't be a script of core, because it is what makes core's scripts trustworthy. Everything after
+# it is pipelines/shared/scripts/core-job.sh: the pinned tools, the CLI, `platform instance facts` and the platform
+# script (US17.36).
+#
+# The CLI is built once, in validate, and handed on by its digest (W23; ADR-0081 section 4, amended 2026-12-08):
+#   - validate's step `cli` builds and packs it right after the fetch, before anything reads platform-config, and writes
+#     the file's SHA-256 as its output. A step's output is fixed when the step ends: each step writes its own output
+#     file, which the runner reads then, so no later step of the job can change it.
+#   - plan and deploy download platform_cli and `core-job.sh install` compares its SHA-256 with validate's output before
+#     it installs a tool or unpacks anything; they run no npm.
+#   - So whatever platform-config's data could do in validate after the step `cli` can't change the CLI the jobs with a
+#     credential run without the check failing. That data reaches plan and deploy anyway (they read the same commit of
+#     platform-config with the same CLI); a runner taken over below the workflow could forge any job output, the names
+#     of W16 too, as before.
+#
+# A job passes data to the next only as an output or an artifact. Rules (pipelines/github/tests/check-workflows.py
+# W01-W24): no inputs and no secrets; only `core`, `plan` and `deploy` ask for an OIDC token, and only `plan` and
+# `deploy` sign in, each in its environment; no expression in `run:` text; never $GITHUB_ENV or $GITHUB_PATH; actions
+# pinned by their commit, the registry's (pipelines/shared/tools/tools.json `actions`, W24); `core` refuses any ref but
+# the default branch (W17); checkouts of platform-config only (W18); `deploy` only after a plan that found a change,
+# with that plan (W19); nothing reads what started the run (W20); no deploy event, no summary, no output but the ones
+# named here (W21); one fetch of core, the same in every job (W22); the CLI built once, checked by its digest (W23).
+name: SAF platform
+
+on:
+  workflow_call: {}
+
+permissions: {}
+
+concurrency:
+  # One run per environment at a time, a newer one waiting (Azure DevOps' Exclusive lock, runLatest).
+  group: saf-platform-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  core:
+    name: validate.core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha: ${{ steps.core.outputs.sha }}
+      tag: ${{ steps.core.outputs.tag }}
+      env: ${{ steps.core.outputs.env }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        id: core
+        shell: bash
+        env:
+          SAF_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # 0. The ref, before anything else (US17.11): platform-config's default branch, the one its rulesets protect
+          #    (~DEFAULT_BRANCH). GitHub sets the caller's ref (GITHUB_REF, GITHUB_WORKFLOW_REF), and the caller's event
+          #    names the repository's default branch: a push and a run by hand carry it, an event without it fails
+          #    (Verify in sandbox: GH-21). A run from another branch, a tag or a pull request ends here, before this job
+          #    asks for a token and before any job signs in. There is no plan of an unmerged change: a pull request is
+          #    previewed by its validation, without credentials.
+          [[ ${SAF_DEFAULT_BRANCH:-} =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || fail "this run's event names no default branch of platform-config"
+          [ "$GITHUB_REF" = "refs/heads/$SAF_DEFAULT_BRANCH" ] && [ "${GITHUB_WORKFLOW_REF##*@}" = "$GITHUB_REF" ] \
+            || fail "this run is not on platform-config's default branch $SAF_DEFAULT_BRANCH: the platform workflow runs only from it"
+          # 1. This run's commit of core: the job's own OIDC token, with an audience no Azure credential accepts.
+          resp="$(curl --fail --silent --show-error --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=saf-core")"
+          payload="$(jq -er .value <<< "$resp" | cut -d. -f2 | tr '_-' '/+')"
+          while [ $((${#payload} % 4)) -ne 0 ]; do payload="$payload="; done
+          claims="$(base64 -d <<< "$payload")"
+          ref="$(jq -er .job_workflow_ref <<< "$claims")"
+          sha="$(jq -er .job_workflow_sha <<< "$claims")"
+          [[ $ref =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/saf-platform\.yml@refs/tags/([^/]+)$ ]] \
+            || fail "this run is not core's saf-platform.yml at a release tag"
+          tag="${BASH_REMATCH[1]}"
+          # 2. The environment: the caller's file on a branch of platform-config. platform.yml is the platform environment
+          #    (ADR-0084 section 1), platform-<env>.yml an app environment; platform-platform.yml is neither.
+          [[ $GITHUB_WORKFLOW_REF =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/platform(-([a-z][a-z0-9]{1,7}))?\.yml@refs/heads/ ]] \
+            || fail "the caller is not platform-config's .github/workflows/platform.yml or platform-<env>.yml on a branch"
+          env="${BASH_REMATCH[2]:-platform}"
+          [ "${BASH_REMATCH[2]:-}" != platform ] || fail "the platform environment's caller is platform.yml, not platform-platform.yml"
+          # 3. The release (the tag of the token's job_workflow_ref) at the token's commit (job_workflow_sha).
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+          printf 'sha=%s\ntag=%s\nenv=%s\n' "$sha" "$tag" "$env" >> "$GITHUB_OUTPUT"
+          echo "core $tag at $sha; environment $env"
+
+  validate:
+    name: validate.validate
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      planEnvironment: ${{ steps.names.outputs.planEnvironment }}
+      deployEnvironment: ${{ steps.names.outputs.deployEnvironment }}
+      planCredential: ${{ steps.names.outputs.planCredential }}
+      deployCredential: ${{ steps.names.outputs.deployCredential }}
+      cliSha256: ${{ steps.cli.outputs.cliSha256 }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: The pinned tools and the platform CLI, built once for this run
+        id: cli
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" build node
+      - name: Keep platform_cli
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform_cli
+          path: saf-out/platform_cli
+          retention-days: 30
+          if-no-files-found: error
+      - name: Validate the run, instance.yaml and the inputs
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ needs.core.outputs.env }}
+          SAF_CORE_REF: refs/tags/${{ needs.core.outputs.tag }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run platform/validate.sh
+      - name: Names of this environment's deploy
+        id: names
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ needs.core.outputs.env }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # The GitHub environments and the federated credentials of the plan and the deploy job, as the CLI names them
+          # for this environment (src/github/names.ts, held equal to naming.bicep). Only these four values leave the job,
+          # each checked against the characters a name has.
+          out="$RUNNER_TEMP/platform-names.json"
+          node "$GITHUB_WORKSPACE/s/core/tools/platform-cli/dist/src/cli.js" pipeline platform-names --instance "$GITHUB_WORKSPACE/s/config/instance.yaml" --env "$SAF_ENV_NAME" --output "$out"
+          [[ $GITHUB_WORKFLOW_REF =~ /(\.github/workflows/[A-Za-z0-9._-]+)@ ]] || fail "no caller file in the workflow reference"
+          [ "${BASH_REMATCH[1]}" = "$(jq -er .github.workflow "$out")" ] || fail "the caller's file is not the workflow instance.yaml gives this environment"
+          for key in planEnvironment deployEnvironment planCredential deployCredential; do
+            value="$(jq -er ".github.$key" "$out")"
+            [[ $value =~ ^[A-Za-z0-9._-]{1,120}$ ]] || fail "the CLI named no valid $key"
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_OUTPUT"
+          done
+
+  plan:
+    name: plan.plan
+    needs: [core, validate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ needs.validate.outputs.planEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      changed: ${{ steps.decide.outputs.changed }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Roles gate, compare and preview
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ needs.core.outputs.env }}
+          SAF_SERVICE_CONNECTION: ${{ needs.validate.outputs.planCredential }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run platform/plan.sh
+      - name: Decide whether the deploy job runs
+        id: decide
+        if: always()
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/platform/decide.sh"
+      - name: Keep platform_plan
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform_plan
+          path: saf-out/platform_plan
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy:
+    name: deploy.deploy
+    needs: [core, validate, plan]
+    if: needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: ${{ needs.validate.outputs.deployEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download platform_plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_plan
+          path: in/platform_plan
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Environment (pass 1 when new, saf-jobs, pass 2, jobs), then the portal in its host
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ needs.core.outputs.env }}
+          SAF_SERVICE_CONNECTION: ${{ needs.validate.outputs.deployCredential }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run platform/deploy.sh
+      - name: Keep platform_deploy
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform_deploy
+          path: saf-out/platform_deploy
+          retention-days: 30
+          if-no-files-found: warn
