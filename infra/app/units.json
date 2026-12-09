@@ -1,0 +1,36 @@
+{
+  "description": "Provisioning units of an app (ADR-0048 section 2). Generated: python3 infra/tests/check-infra.py --update-units (core CI fails when stale). fingerprint = sha256 of the unit's compiled templates (_generator metadata removed, canonical JSON), its .bicepparam files and its revision, each part length-prefixed. Edit only `revision`, by hand, when a script changes what the unit does in Azure while its template and inputs stay the same. since = the core version since which the fingerprint is unchanged; `unreleased` until tools/scripts/release-units.mjs <version> at release time.",
+  "schemaVersion": 1,
+  "units": {
+    "lz": {
+      "revision": 1,
+      "fingerprint": "0e20fdd6568a4e5ec513e17e3904e86ee79364c3c06a01af8873b540bd25acc1",
+      "since": "v0.2.0-rc.28"
+    },
+    "entra": {
+      "revision": 1,
+      "fingerprint": "18c810db73c13c4a10c84ca3c27423ff965ebc17c355752832a426215ffb7ddd",
+      "since": "v0.1.0-rc.48"
+    },
+    "release": {
+      "revision": 1,
+      "fingerprint": "4f87aec8f16376c0986d25a4d46cb4f0619a70f8f02f07f11cd3e1c53d76db42",
+      "since": "v0.2.0-rc.28"
+    },
+    "frontdoor": {
+      "revision": 1,
+      "fingerprint": "47165a67edc0e5b4935e6ad7f3ef6b6b2106570c9f3065bd8ede84028510f6de",
+      "since": "v0.2.0-rc.28"
+    },
+    "pep": {
+      "revision": 1,
+      "fingerprint": "209178f391d7719dcc61622924400b58b400b93410981c57354dea9fd479c06d",
+      "since": "v0.2.0-rc.28"
+    },
+    "ado": {
+      "revision": 2,
+      "fingerprint": "673aeeb08cfbb00b91e5e3c60b5ba31896d55b522b1be2dccb0645a59bae8775",
+      "since": "v0.1.0-rc.36"
+    }
+  }
+}
