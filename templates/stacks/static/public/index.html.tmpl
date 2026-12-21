@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Everything this website loads comes from the website itself: no other website's fonts, scripts or styles. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'" />
+    <title>{{APP_NAME}}</title>
+    <link rel="icon" href="/images/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/theme/theme.css" />
+    <link rel="stylesheet" href="/css/site.css" />
+    <script type="module" src="/js/site.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to the content</a>
+    <header class="site-header">
+      <div class="container site-header__inner">
+        <a class="brand" href="/">
+          <img src="/images/logo.svg" alt="" width="32" height="32" />
+          <span>{{APP_NAME}}</span>
+        </a>
+        <nav aria-label="Main">
+          <ul class="nav">
+            <li><a href="#about">About</a></li>
+            <li><a href="#contact">Contact</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero">
+        <div class="container">
+          <h1>{{APP_NAME}}</h1>
+          <p class="lead">{{APP_DESCRIPTION}}</p>
+          <p><a class="button" href="#about">Read more</a></p>
+        </div>
+      </section>
+
+      <section id="about" class="container section">
+        <h2>About</h2>
+        <p>
+          Replace this text with what your visitors should know. Everything on this website is public:
+          anyone on the internet can read it.
+        </p>
+        <div class="cards">
+          <article class="card">
+            <h3>First topic</h3>
+            <p>A short paragraph about the first thing your visitors look for.</p>
+          </article>
+          <article class="card">
+            <h3>Second topic</h3>
+            <p>A short paragraph about the second thing.</p>
+          </article>
+          <article class="card">
+            <h3>Third topic</h3>
+            <p>A short paragraph about the third thing.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="contact" class="container section">
+        <h2>Contact</h2>
+        <p>Say how visitors reach you, for example the team's shared mailbox. Never a person's private details.</p>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <p>&copy; <span data-year></span> {{APP_NAME}}</p>
+      </div>
+    </footer>
+  </body>
+</html>

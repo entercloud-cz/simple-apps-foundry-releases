@@ -1,0 +1,27 @@
+{
+  "prefix": "contoso",
+  "environmentName": "prod",
+  "environmentNaming": {
+    "convention": "legacy",
+    "role": "apps",
+    "token": "prod"
+  },
+  "slug": "hotel-news",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "organization": "contoso",
+  "repositoryId": 123456790,
+  "ownerId": 987654321,
+  "credentials": [
+    {
+      "role": "live",
+      "expression": "claims['sub'] eq 'repo:contoso@987654321/contoso-hotel-news@123456790:environment:prod' and claims['job_workflow_ref'] matches 'contoso/contoso-core/.github/workflows/saf-website.yml@refs/tags/v*' and claims['repository_id'] eq '123456790' and claims['repository_owner_id'] eq '987654321'"
+    },
+    {
+      "role": "draft",
+      "expression": "claims['sub'] eq 'repo:contoso@987654321/contoso-hotel-news@123456790:environment:prod-draft' and claims['job_workflow_ref'] matches 'contoso/contoso-core/.github/workflows/saf-website.yml@refs/tags/v*' and claims['repository_id'] eq '123456790' and claims['repository_owner_id'] eq '987654321'"
+    }
+  ],
+  "website": {
+    "generation": 0
+  }
+}

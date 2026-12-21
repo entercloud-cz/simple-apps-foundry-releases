@@ -1,0 +1,456 @@
+# Core's website workflow on a GitHub instance (ADR-0080; ADR-0081 sections 4 to 6; ADR-0090 sections 8 to 11 and 15;
+# US16.13): the publish of a public website, the twin of Azure DevOps' templates/stages/website-publish.yml, with the same
+# scripts (pipelines/shared/scripts/website-*.sh, report.sh). Never runs in core's own repository: it is called
+# (workflow_call) by the website repository's caller file, .github/workflows/saf-delivery.yml, which the unit github
+# seeds and the organisation ruleset {prefix}-workflows keeps (src/github/caller.ts):
+#
+#   on:
+#     push:
+#       branches: [<default branch>, draft]       # live, and the draft (ADR-0080, amended 2026-11-29)
+#     workflow_dispatch:
+#       inputs: { action, targetEnvironment, sourceRunId }   # the portal's going back (redeploy) to run N
+#   permissions: {}
+#   jobs:
+#     website:
+#       uses: <org>/<prefix>-core/.github/workflows/saf-website.yml@<coreVersion>
+#       permissions: { contents: read, actions: read, id-token: write }
+#
+# Jobs (named by step, ADR-0090 section 13):
+#
+#   core ──► check ──► publish
+#
+#   core     first the ref: a run from anything but the website's default branch or `draft` fails here, before this
+#            job asks for a token (the environments' deployment branch policies are the second guard). Then the
+#            platform data (ADR-0090 section 8): the repository variable SAF_PLATFORM (the view) must have the SHA-256
+#            of the repository's custom property saf-platform-view, which only organisation actors set, read with the
+#            job's token (Verify in sandbox: GH-42); the view names the public releases repository. Then this run's own
+#            commit of core, from the job's OIDC token (job_workflow_sha; audience saf-core, which no Azure credential
+#            accepts): the release tag fetched anonymously from that repository must be exactly that commit (ADR-0081
+#            section 4). Outputs the commit, the tag, the releases repository and the view's hash.
+#   check    no credentials (ADR-0029 at job level; the Azure DevOps twin runs both in one job, a risk ADR-0080 records):
+#            the platform CLI, built once for the run (artifact platform_cli, its SHA-256 the output cliSha256); the
+#            view's configuration (`core-job.sh view`: config-view checks the variable against core's hash); with the
+#            run's token (actions: read) `platform pipeline environments-check --workflow website`, which reads the
+#            website's {env} and {env}-draft and fails when one is missing or differs from what the unit github writes
+#            (ADR-0090 section 15; GitHub would create a missing one, unprotected, for the job that names it); then
+#            `platform pipeline website-run` decides the run from its event, ref and the dispatch's inputs (a push to
+#            the default branch: live; to draft: the draft; the portal's dispatch on the default branch: live again or
+#            going back to run N; anything else is refused) and names the GitHub environment the publish runs in. A
+#            publish (not a going back) checks the content as Azure DevOps does: `platform check` (SARIF), the files
+#            of public/ packed and listed, Trivy's secret scan, the release manifest; it keeps them as artifacts
+#            (site, release-manifest, CodeAnalysisLogs-build) and their SHA-256 as outputs. Its output `attempt` is
+#            the run attempt it checked in: publish runs only in that attempt (W25; "Re-run failed jobs" skips it,
+#            "Re-run all jobs" checks again).
+#   publish  in the GitHub environment check named ({env} or {env}-draft, no reviewers: a website never waits for a
+#            person), in the run's turn (below). Before it signs in, `website-publish.sh stage` decides the run
+#            again (it must be check's) and compares the content check kept with check's SHA-256. Then azure/login
+#            as the website's delivery identity (the environment's variables, its credential from the unit
+#            federation), and: a publish runs website-deploy.sh (the upload, the smoke test, the result) and
+#            website-record.sh write (a live publish keeps its release record under
+#            saf-release/runs/{runId}/; a draft keeps none); going back runs website-record.sh read (run N's record
+#            only, checked by the CLI), website-deploy.sh with SAF_ACTION redeploy, and website-record.sh write, which
+#            renews run N's record. Last, the release result as an artifact and the deploy event (report.sh), both
+#            also after a failure.
+#
+# Runs publish in turn (ADR-0080; ADR-0081 section 4). The whole run is in the concurrency group saf-website-<ref>
+# (W31), so the runs of the default branch (its pushes and the portal's going back) take their turn one at a time, a
+# newer one waiting (cancel-in-progress false), and so do those of draft; live and draft never wait for each other.
+# GitHub keeps one waiting run per group: a run that joins it cancels the one waiting (GH-12, Azure DevOps' runLatest),
+# which it supersedes; the cancelled run starts no job, so the portal sees no deployment of it. Then website-deploy.sh's
+# newer-run guard compares this run with the run that wrote the release marker (its deployRunId), going back included:
+# a re-run of an older run ("Re-run all jobs" keeps its run ID) publishes nothing over a newer run's publish, and a
+# re-run of the run that published last publishes again. Such a re-run joins the group like a new run, so it can cancel
+# a newer run waiting there, which then has to be run again. Concurrency on the job publish instead would order the
+# publishes by the end of check, not by run, and let a going back overtake a push or be cancelled behind an older one.
+#
+# The deploy event runs after a failed record write too, and reports the job's status, failed: the website is live with
+# the new content (release-result.json says so), but a live publish is complete only with its record, since going back
+# to it reads nothing else; the failure tells the owner and the platform team to run it again ("Re-run all jobs": the
+# same content uploads nothing, and the record is written). If a newer run has published meanwhile, that re-run
+# publishes nothing (skipped-newer-deployed) and keeps no record: as on Azure DevOps, the portal reads it as skipped,
+# with no version to go back to.
+#
+# Untested on GitHub (docs/runbooks/sandbox-verification.md): Verify in sandbox: GH-40 (the publish's time, the
+# concurrency group of the called workflow, one sign-in for the storage and the portal's scopes, a re-run attempt's
+# artifacts, the dispatching identity), GH-41 (the environments check), GH-42 (the property read with the job's
+# token), WEB-17 (the release record, going back, a failed record write).
+#
+# Every job after `core` fetches core again and checks it against `core`'s commit, so all of them run exactly the core
+# the credential trusts (W15, W22). The fetch reads the releases repository from s/config/pipelines/inputs/core.json, as
+# in platform-config; this repository has no platform-config, so the step before the fetch writes that file from
+# core's output (W31), and `core-job.sh view` replaces s/config with the view's configuration after it.
+#
+# A job passes data to the next only as an output or an artifact. Rules (pipelines/github/tests/check-workflows.py
+# W01-W33): no inputs and no secrets; only `core` and `publish` ask for an OIDC token, and only `publish` signs in, in
+# its environment; no expression in `run:` text; never $GITHUB_ENV or $GITHUB_PATH; actions pinned by their commit, the
+# registry's (W24); checkouts of the website only, never in publish (W18); one fetch of core, the same in every job
+# (W22); the CLI built once, checked by its digest (W23); every GitHub environment checked, in the same run attempt,
+# before a job names it (W25); the website's jobs, refs, turn and the view (W31), the check before the sign-in, the
+# order of publish's steps and the env of each (W32), and the run's origin read only by the CLI (W33).
+name: SAF website
+
+on:
+  workflow_call: {}
+
+permissions: {}
+
+concurrency:
+  group: saf-website-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  core:
+    name: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha: ${{ steps.core.outputs.sha }}
+      tag: ${{ steps.core.outputs.tag }}
+      releases: ${{ steps.core.outputs.releases }}
+      view: ${{ steps.core.outputs.view }}
+    steps:
+      - name: Core at this run's commit
+        id: core
+        shell: bash
+        env:
+          SAF_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # 0. The ref, before anything else: the website's default branch (live) or draft (its draft), from its caller
+          #    file there. GitHub sets the caller's ref (GITHUB_REF, GITHUB_WORKFLOW_REF), and the caller's event names
+          #    the repository's default branch. Any other branch, a tag or a pull request ends here, before this job asks
+          #    for a token; `platform pipeline website-run` decides the rest in check.
+          [[ ${SAF_DEFAULT_BRANCH:-} =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || fail "this run's event names no default branch of the website's repository"
+          { [ "$GITHUB_REF" = "refs/heads/$SAF_DEFAULT_BRANCH" ] || [ "$GITHUB_REF" = refs/heads/draft ]; } && [ "${GITHUB_WORKFLOW_REF##*@}" = "$GITHUB_REF" ] \
+            || fail "this run is not on the website's default branch $SAF_DEFAULT_BRANCH or on draft: a website publishes only those two"
+          [[ $GITHUB_WORKFLOW_REF =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/saf-delivery\.yml@refs/heads/ ]] \
+            || fail "the caller is not the website's .github/workflows/saf-delivery.yml"
+          # 1. The platform data: the view (the repository variable SAF_PLATFORM) has the SHA-256 of the repository's
+          #    custom property saf-platform-view, which only organisation actors set (ADR-0090 section 8), read with this
+          #    job's token. It names the releases repository core is fetched from.
+          props="$(curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/properties/values")"
+          view="$(jq -r '.[] | select(.property_name == "saf-platform-view") | .value // empty' <<< "$props")"
+          [[ $view =~ ^[0-9a-f]{64}$ ]] || fail "the repository's property saf-platform-view holds no SHA-256: provisioning writes it with the view"
+          [ "$(printf '%s' "$SAF_PLATFORM" | sha256sum | cut -d' ' -f1)" = "$view" ] \
+            || fail "the repository variable SAF_PLATFORM is not the view provisioning wrote (its SHA-256 isn't the property saf-platform-view's)"
+          releases="$(jq -er '.instance.coreReleases.repository' <<< "$SAF_PLATFORM")" || fail "the view names no releases repository of core"
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$releases" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+          # 2. This run's commit of core: the job's own OIDC token, with an audience no Azure credential accepts.
+          resp="$(curl --fail --silent --show-error --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=saf-core")"
+          payload="$(jq -er .value <<< "$resp" | cut -d. -f2 | tr '_-' '/+')"
+          while [ $((${#payload} % 4)) -ne 0 ]; do payload="$payload="; done
+          claims="$(base64 -d <<< "$payload")"
+          ref="$(jq -er .job_workflow_ref <<< "$claims")"
+          sha="$(jq -er .job_workflow_sha <<< "$claims")"
+          [[ $ref =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/saf-website\.yml@refs/tags/([^/]+)$ ]] \
+            || fail "this run is not core's saf-website.yml at a release tag"
+          tag="${BASH_REMATCH[1]}"
+          # 3. The release (the tag of the token's job_workflow_ref) at the token's commit (job_workflow_sha).
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+          printf 'sha=%s\ntag=%s\nreleases=%s\nview=%s\n' "$sha" "$tag" "$releases" "$view" >> "$GITHUB_OUTPUT"
+          echo "core $tag at $sha; platform data $view"
+
+  check:
+    name: check
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      cliSha256: ${{ steps.cli.outputs.cliSha256 }}
+      attempt: ${{ github.run_attempt }}
+      slug: ${{ steps.decide.outputs.slug }}
+      environment: ${{ steps.decide.outputs.environment }}
+      target: ${{ steps.decide.outputs.target }}
+      action: ${{ steps.decide.outputs.action }}
+      githubEnvironment: ${{ steps.decide.outputs.githubEnvironment }}
+      resultArtifact: ${{ steps.decide.outputs.resultArtifact }}
+      sourceRunId: ${{ steps.decide.outputs.sourceRunId }}
+      defaultBranch: ${{ steps.decide.outputs.defaultBranch }}
+      siteSha256: ${{ steps.content.outputs.siteSha256 }}
+      manifestSha256: ${{ steps.content.outputs.manifestSha256 }}
+    steps:
+      - name: Check out the website
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/app
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: The pinned tools and the platform CLI, built once for this run
+        id: cli
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" build node trivy
+      - name: Keep platform_cli
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform_cli
+          path: saf-out/platform_cli
+          retention-days: 30
+          if-no-files-found: error
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: The GitHub environments this run names, as the platform writes them
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node "$GITHUB_WORKSPACE/s/core/tools/platform-cli/dist/src/cli.js" pipeline environments-check --instance "$GITHUB_WORKSPACE/s/config/instance.yaml" --workflow website
+      - name: What this run publishes
+        id: decide
+        shell: bash
+        env:
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # The run's target, action, environment and GitHub environment, as the CLI decides them from the event, the
+          # ref and the dispatch's inputs (src/pipeline/website-run.ts). Only these values leave the job, each checked
+          # against the characters it has (the longest, defaultBranch: refs/heads/ and the schema's 200); no name is
+          # built in this file (W32 holds this text).
+          out="$RUNNER_TEMP/website-run.json"
+          node "$GITHUB_WORKSPACE/s/core/tools/platform-cli/dist/src/cli.js" pipeline website-run --config-dir "$GITHUB_WORKSPACE/s/config" --output "$out"
+          for key in slug environment target action githubEnvironment resultArtifact sourceRunId defaultBranch; do
+            value="$(jq -r ".$key" "$out")"
+            [[ $value =~ ^[A-Za-z0-9._/-]{0,211}$ ]] || fail "the CLI named no valid $key"
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_OUTPUT"
+          done
+      - name: The website's content, checked
+        id: content
+        if: steps.decide.outputs.action == 'deliver'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ steps.decide.outputs.slug }}
+          SAF_TARGET: ${{ steps.decide.outputs.target }}
+          SAF_CORE_REF: refs/tags/${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          scripts="$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts"
+          bash "$scripts/website-check.sh"
+          bash "$scripts/website-publish.sh" content
+          bash "$scripts/website-publish.sh" scan
+          bash "$scripts/website-publish.sh" release
+          printf 'siteSha256=%s\n' "$(sha256sum "$GITHUB_WORKSPACE/saf-out/site/site.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          printf 'manifestSha256=%s\n' "$(sha256sum "$GITHUB_WORKSPACE/saf-out/release-manifest/release-manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Keep site
+        if: steps.decide.outputs.action == 'deliver'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: saf-out/site
+          retention-days: 30
+          if-no-files-found: error
+      - name: Keep release-manifest
+        if: (success() || failure()) && steps.decide.outputs.action == 'deliver'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-manifest
+          path: saf-out/release-manifest
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Keep CodeAnalysisLogs-build
+        if: (success() || failure()) && steps.decide.outputs.action == 'deliver'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CodeAnalysisLogs-build
+          path: saf-out/CodeAnalysisLogs
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Keep why the publish stopped
+        if: failure() && steps.decide.outputs.action == 'deliver'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.decide.outputs.resultArtifact }}
+          path: saf-out/release-result
+          retention-days: 30
+          if-no-files-found: ignore
+
+  publish:
+    name: publish
+    needs: [core, check]
+    if: needs.check.outputs.attempt == github.run_attempt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ needs.check.outputs.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download site
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: in/site
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: The run and the content check kept, before the sign-in
+        shell: bash
+        env:
+          SAF_TARGET: ${{ needs.check.outputs.target }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_GITHUB_ENVIRONMENT: ${{ needs.check.outputs.githubEnvironment }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_SITE_SHA256: ${{ needs.check.outputs.siteSha256 }}
+          SAF_MANIFEST_SHA256: ${{ needs.check.outputs.manifestSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/website-publish.sh" stage
+      - name: Sign in as the website's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ needs.check.outputs.environment }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/website-record.sh" read
+      - name: Publish
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ needs.check.outputs.environment }}
+          SAF_TARGET: ${{ needs.check.outputs.target }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_GITHUB_ENVIRONMENT: ${{ needs.check.outputs.githubEnvironment }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/website-deploy.sh"
+      - name: Keep the release record
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ needs.check.outputs.environment }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/website-record.sh" write
+      - name: Keep the release result
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.check.outputs.resultArtifact }}
+          path: saf-out/release-result
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Deploy event for the portal
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ needs.check.outputs.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ needs.check.outputs.githubEnvironment }}
+          SAF_JOB_STATUS: ${{ job.status }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/report.sh"

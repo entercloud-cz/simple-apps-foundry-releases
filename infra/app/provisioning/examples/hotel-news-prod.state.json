@@ -1,0 +1,7 @@
+{
+  "ado": { "issuer": "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000001/v2.0", "subject": "/eid1/c/pub/t/AAAAAAAAAAAAAAAAAAAAAA/a/BBBBBBBBBBBBBBBBBBBBBB/sc/00000000-0000-0000-0000-0000000000c3/00000000-0000-0000-0000-0000000000d3" },
+  "easyAuthSecretExists": false,
+  "budgetStartDate": "2026-11-01",
+  "entra": null,
+  "releaseRecord": null
+}

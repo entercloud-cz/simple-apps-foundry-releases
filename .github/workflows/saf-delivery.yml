@@ -1,0 +1,1804 @@
+# Core's delivery workflow on a GitHub instance (ADR-0029; ADR-0081 sections 4 to 6; ADR-0090 sections 2, 8, 10, 11,
+# 13 and 15; US16.14): an app's build, scan and deploys, the twin of Azure DevOps' app-delivery.yml with the same
+# scripts (pipelines/shared/scripts/). Never runs in core's own repository: it is called (workflow_call) by the app
+# repository's caller file, .github/workflows/saf-delivery.yml, which the unit github seeds and the organisation ruleset
+# {prefix}-workflows keeps (src/github/caller.ts):
+#
+#   on:
+#     push:
+#       branches: [<default branch>]
+#     workflow_dispatch:
+#       inputs: { action, targetEnvironment, sourceRunId }   # the portal's deploy again, and going back to run N
+#   permissions: {}
+#   jobs:
+#     delivery:
+#       uses: <org>/<prefix>-core/.github/workflows/saf-delivery.yml@<coreVersion>
+#       permissions: { contents: read, actions: read, id-token: write, attestations: write }
+#
+# The caller grants what the jobs below need together, no more (W03): attestations: write is deploy-1's alone.
+#
+# Jobs (named by step, ADR-0090 section 13; a level job takes its entry's name, deploy_<env> or preview_<env>, as Azure
+# DevOps names the stage). The plan's row 16 names a job `plan`: it is folded into check, which decides the run.
+#
+#   core ──► check ──► build ──► scan ──► deploy-1 ──► sources-2 ──► preview-2 ──► deploy-2 ──► sources-3 ──► ...
+#
+#   core      first the ref: a run that is not on a branch of the app's repository, from its caller file there, fails
+#             here, before this job asks for a token. Then the platform data (ADR-0090 section 8): the repository
+#             variable SAF_PLATFORM (the view) must have the SHA-256 of the repository's custom property
+#             saf-platform-view, which only organisation actors set (Verify in sandbox: GH-42). Then this run's own commit
+#             of core, from the job's OIDC token (job_workflow_sha; audience saf-core, which no Azure credential accepts),
+#             fetched from the public releases repository (ADR-0081 section 4).
+#   check     no credentials: the platform CLI, built once for the run (platform_cli, its SHA-256 the output
+#             cliSha256); the view's configuration; `platform pipeline environments-check --workflow delivery`, which
+#             reads every GitHub environment of the app ({env}, and {env}-preview for a production that promotes) and
+#             fails when one is missing or differs from what the unit github writes (ADR-0090 section 15); then
+#             `platform pipeline delivery-run` decides the run from its event, ref and the dispatch's inputs: the
+#             branch (deliveryRef, the one place that decides it: the app's default branch, ADR-0081 sections 4 and 5),
+#             a dispatch only from the portal's GitHub App (its slug in the view; the run's actor and triggering actor
+#             must both be the App's bot, so a person's re-run of a dispatch is refused; Verify in sandbox: GH-44), the
+#             action (deliver, or redeploy: going back to run N in one environment) and each level's matrix of the app's
+#             environments (ADR-0090 section 2, at most four levels). prepare.sh keeps the platform's inputs of the build
+#             (the secret scan allowlist). Its output `attempt` is the run attempt it checked in: no job that names an
+#             environment runs in another (W25).
+#   build     untrusted (ADR-0029): the app's Dockerfile runs here, so the job has contents: read only, no environment,
+#             no outputs, no OIDC token and never the platform data: s/config is instance.yaml with the instance's
+#             environment names alone (`core-job.sh names`, from check's output; rule W34). build-image.sh and
+#             check-app.sh, as on Azure DevOps; the image archive and the SARIF as artifacts.
+#   scan      trusted, never runs the app's code: the archive's digest (image-digest.sh), the Trivy DBs by digest
+#             (trivy-db.sh fetch: no cache), scan.sh, the release inputs, what deploys (deploy.branches and the default
+#             branch, release-manifest.sh decide) and the release manifest; the SHA-256 of the manifest, the scan report
+#             and the image archive as outputs, so a deploy job takes exactly what scan checked. Its steps, and build's,
+#             are exactly the ones rule W37 lists: none can be dropped, swallowed or added.
+#   deploy-n  one job per level, a matrix of the level's environments (deploy_1: the build environments, push; deploy_2
+#             to deploy_4: the promotion environments, import from their source), each entry in its GitHub environment
+#             {env} (production's waits for the platform team's review). Every level runs on `!cancelled()` and check's
+#             success (ADR-0090 sections 2 and 15). Before the sign-in, delivery-stage.sh decides the run again and checks
+#             what scan kept against its SHA-256; then azure/login as the app's delivery identity (the environment's
+#             variables, its credential from the unit federation), going back's release-record.sh read, production's
+#             gate.sh, deploy.sh, release-record.sh write; the release result (with its run and attempt) as an artifact
+#             and the deploy event, also after a failure.
+#             deploy-1, the job that pushes the image to the registry, attests it (ADR-0083 section 6, ADR-0090 section
+#             12): after release-record.sh write, delivery-attest.sh names the image this job pushed (a deliver of a build
+#             environment, never a redeploy or a promotion; deploy.sh's result succeeded, mode push, this run and attempt,
+#             its digest the one of the release manifest scan kept), and actions/attest-build-provenance attests
+#             <login server>/<repository> at that digest. A deploy that skipped for a newer run pushed nothing and
+#             attests nothing. Each build environment's entry attests the same digest under its own registry's name. Only
+#             deploy-1 has attestations: write (W03). Production's gate on the attestation is not built yet (PR-18).
+#             Verify in sandbox: GH-28.
+#   sources-n named check (the step whose decision it completes, as the provisioning workflow's entra_changes): GitHub
+#             can't skip one entry of a matrix job, so after level n-1 this job narrows check's matrices of level n
+#             (`platform pipeline delivery-sources`, delivery-sources.sh) to the entries whose source released this run's
+#             image in this run attempt (its release result: succeeded, this run, this attempt, the manifest's digest);
+#             a redeploy's entries stay. No credential, no environment, contents: read only; it only removes entries.
+#             So a failed dev holds back only what promotes from dev: no preview runs and no review is asked for a
+#             production whose source failed, and a prod that promotes from a healthy test still runs.
+#   preview-n production's what-if (preview.sh) before its review, in {env}-preview (no reviewers; the same delivery
+#             identity), as Azure DevOps' preview stage; its result (with its run and attempt, run.json) is the artifact
+#             production's deploy needs.
+#
+# A deploy takes its turn per environment: each deploy job is in the concurrency group saf-delivery-<env> (ADR-0081
+# section 4: one group per app and environment), cancel-in-progress false, so a deploy waits for the running one. GitHub
+# keeps one waiting job per group, the last to join, whatever its run (Azure DevOps' runLatest keeps the newest run): a
+# newer run's waiting deploy is cancelled by an older run's job that joins after it. That environment then stays on the
+# older run's version until a new push, or until a person runs "Re-run all jobs" on the newer run (a run a push
+# started: the dispatch check refuses a person's re-run of the portal's dispatch). The portal can't deploy it again: it
+# goes back only to a run that kept a release record there. deploy.sh's newer-run guard keeps the rest safe, going back
+# included: the Container App's tag saf-deploy-run-id names the run that deployed it, and an older run (one that waited,
+# or a re-run, which keeps its run ID) never overwrites a newer run's deployment; the same run deploys again. Verify in
+# sandbox: GH-45 (a matrix job's concurrency group, and a job waiting for its review in it).
+#
+# Known limits on GitHub: a download by pattern that matches nothing downloads nothing (a source that kept no release
+# result, or production's preview failed): Verify in sandbox: GH-46. Production doesn't check the build's provenance
+# attestation before its deploy yet (PR-18).
+#
+# Every job after `core` fetches core again and checks it against `core`'s commit (W15, W22); the fetch reads the
+# releases repository from s/config/pipelines/inputs/core.json, which the step before it writes from core's output, and
+# `core-job.sh view` (or `names`, in build) replaces s/config after it.
+#
+# Rules (pipelines/github/tests/check-workflows.py W01-W25 and W34-W37): no inputs and no secrets; only `core` and the
+# level jobs ask for an OIDC token, only the level jobs sign in, each in its matrix entry's environment, and only
+# deploy-1 attests (W03); no expression in `run:` text; never $GITHUB_ENV or $GITHUB_PATH; actions pinned by their
+# commit, the registry's (W24); checkouts of the app only, never in a job that signs in (W18); one fetch of core, the
+# same in every job (W22); the CLI built once, checked by its digest (W23); every GitHub environment checked, in the
+# same run attempt, before a job names it (W25); the jobs, their needs, outputs and turn, and a build that never reads
+# the platform data (W34); the level copies, the stage before each sign-in, and deploy-1's attestation of what it
+# pushed (W35); the run's origin read only by the CLI (W36); every step of check, build, scan and sources-n, every
+# upload, and every level job's `if` exactly (W37, check-templates.py T20's twin).
+name: SAF delivery
+
+on:
+  workflow_call: {}
+
+permissions: {}
+
+jobs:
+  core:
+    name: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha: ${{ steps.core.outputs.sha }}
+      tag: ${{ steps.core.outputs.tag }}
+      releases: ${{ steps.core.outputs.releases }}
+      view: ${{ steps.core.outputs.view }}
+    steps:
+      - name: Core at this run's commit
+        id: core
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # 0. The ref, before anything else: a branch of the app's repository, from its caller file there. GitHub sets
+          #    the caller's ref (GITHUB_REF, GITHUB_WORKFLOW_REF). A tag or a pull request ends here, before this job asks
+          #    for a token; which branch delivers is decided once, in the job check (`platform pipeline delivery-run`).
+          { [[ $GITHUB_REF == refs/heads/* ]] && [ "${GITHUB_WORKFLOW_REF##*@}" = "$GITHUB_REF" ]; } \
+            || fail "this run is not on a branch of the app's repository, from its caller file there"
+          [[ $GITHUB_WORKFLOW_REF =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/saf-delivery\.yml@refs/heads/ ]] \
+            || fail "the caller is not the app's .github/workflows/saf-delivery.yml"
+          # 1. The platform data: the view (the repository variable SAF_PLATFORM) has the SHA-256 of the repository's
+          #    custom property saf-platform-view, which only organisation actors set (ADR-0090 section 8), read with this
+          #    job's token. It names the releases repository core is fetched from.
+          props="$(curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/properties/values")"
+          view="$(jq -r '.[] | select(.property_name == "saf-platform-view") | .value // empty' <<< "$props")"
+          [[ $view =~ ^[0-9a-f]{64}$ ]] || fail "the repository's property saf-platform-view holds no SHA-256: provisioning writes it with the view"
+          [ "$(printf '%s' "$SAF_PLATFORM" | sha256sum | cut -d' ' -f1)" = "$view" ] \
+            || fail "the repository variable SAF_PLATFORM is not the view provisioning wrote (its SHA-256 isn't the property saf-platform-view's)"
+          releases="$(jq -er '.instance.coreReleases.repository' <<< "$SAF_PLATFORM")" || fail "the view names no releases repository of core"
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$releases" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+          # 2. This run's commit of core: the job's own OIDC token, with an audience no Azure credential accepts.
+          resp="$(curl --fail --silent --show-error --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=saf-core")"
+          payload="$(jq -er .value <<< "$resp" | cut -d. -f2 | tr '_-' '/+')"
+          while [ $((${#payload} % 4)) -ne 0 ]; do payload="$payload="; done
+          claims="$(base64 -d <<< "$payload")"
+          ref="$(jq -er .job_workflow_ref <<< "$claims")"
+          sha="$(jq -er .job_workflow_sha <<< "$claims")"
+          [[ $ref =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/saf-delivery\.yml@refs/tags/([^/]+)$ ]] \
+            || fail "this run is not core's saf-delivery.yml at a release tag"
+          tag="${BASH_REMATCH[1]}"
+          # 3. The release (the tag of the token's job_workflow_ref) at the token's commit (job_workflow_sha).
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+          printf 'sha=%s\ntag=%s\nreleases=%s\nview=%s\n' "$sha" "$tag" "$releases" "$view" >> "$GITHUB_OUTPUT"
+          echo "core $tag at $sha; platform data $view"
+
+  check:
+    name: check
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      cliSha256: ${{ steps.cli.outputs.cliSha256 }}
+      attempt: ${{ github.run_attempt }}
+      slug: ${{ steps.decide.outputs.slug }}
+      action: ${{ steps.decide.outputs.action }}
+      targetEnvironment: ${{ steps.decide.outputs.targetEnvironment }}
+      sourceRunId: ${{ steps.decide.outputs.sourceRunId }}
+      defaultBranch: ${{ steps.decide.outputs.defaultBranch }}
+      environments: ${{ steps.decide.outputs.environments }}
+      environmentNames: ${{ steps.decide.outputs.environmentNames }}
+      deploy_1: ${{ steps.decide.outputs.deploy_1 }}
+      preview_2: ${{ steps.decide.outputs.preview_2 }}
+      deploy_2: ${{ steps.decide.outputs.deploy_2 }}
+      preview_3: ${{ steps.decide.outputs.preview_3 }}
+      deploy_3: ${{ steps.decide.outputs.deploy_3 }}
+      preview_4: ${{ steps.decide.outputs.preview_4 }}
+      deploy_4: ${{ steps.decide.outputs.deploy_4 }}
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: The pinned tools and the platform CLI, built once for this run
+        id: cli
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" build node
+      - name: Keep platform_cli
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform_cli
+          path: saf-out/platform_cli
+          retention-days: 30
+          if-no-files-found: error
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: The GitHub environments this run names, as the platform writes them
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node "$GITHUB_WORKSPACE/s/core/tools/platform-cli/dist/src/cli.js" pipeline environments-check --instance "$GITHUB_WORKSPACE/s/config/instance.yaml" --workflow delivery
+      - name: What this run delivers
+        id: decide
+        shell: bash
+        env:
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # The run's action, environments and level matrices, as the CLI decides them from the event, the ref and the
+          # dispatch's inputs (src/pipeline/delivery-run.ts). Only these values leave the job, each one line of the
+          # characters a name, a ref or the CLI's JSON has; no name is built in this file (W35 holds this text).
+          out="$RUNNER_TEMP/delivery-run.json"
+          node "$GITHUB_WORKSPACE/s/core/tools/platform-cli/dist/src/cli.js" pipeline delivery-run --config-dir "$GITHUB_WORKSPACE/s/config" --output "$out"
+          shape='^[][{}":,A-Za-z0-9._/-]*$'
+          for key in slug action targetEnvironment sourceRunId defaultBranch environments environmentNames deploy_1 preview_2 deploy_2 preview_3 deploy_3 preview_4 deploy_4; do
+            value="$(jq -r ".$key" "$out")"
+            [ "${#value}" -le 20000 ] && [[ $value =~ $shape ]] || fail "the CLI named no valid $key"
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_OUTPUT"
+          done
+      - name: The platform's inputs of the build
+        if: steps.decide.outputs.action == 'deliver'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ steps.decide.outputs.slug }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/prepare.sh"
+      - name: Keep platform-inputs
+        if: steps.decide.outputs.action == 'deliver'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-inputs
+          path: saf-out/platform-inputs
+          retention-days: 30
+          if-no-files-found: error
+
+  build:
+    name: build
+    needs: [core, check]
+    if: needs.check.outputs.action == 'deliver'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/app
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node buildx
+      - name: The instance's environment names, without the platform data
+        shell: bash
+        env:
+          SAF_ENVIRONMENT_NAMES: ${{ needs.check.outputs.environmentNames }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" names
+      - name: Download platform-inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform-inputs
+          path: platform-inputs
+      - name: Build the image
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENVIRONMENTS_JSON: ${{ needs.check.outputs.environments }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/build-image.sh"
+      - name: platform check --strict, and the image's smoke test
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/check-app.sh"
+      - name: Keep image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: saf-out/image
+          retention-days: 30
+          if-no-files-found: error
+      - name: Keep CodeAnalysisLogs-build
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CodeAnalysisLogs-build
+          path: saf-out/CodeAnalysisLogs
+          retention-days: 30
+          if-no-files-found: ignore
+
+  scan:
+    name: scan
+    needs: [core, check, build]
+    if: needs.check.outputs.action == 'deliver'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      deployBuildEnvironments: ${{ steps.decide.outputs.deployBuildEnvironments }}
+      promote: ${{ steps.decide.outputs.promote }}
+      manifestSha256: ${{ steps.kept.outputs.manifestSha256 }}
+      trivySha256: ${{ steps.kept.outputs.trivySha256 }}
+      imageSha256: ${{ steps.kept.outputs.imageSha256 }}
+    steps:
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/app
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node trivy oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: in/image
+      - name: The image archive, checked, and its digest
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/image-digest.sh" "$GITHUB_WORKSPACE/in/image/image.oci.tar" "$GITHUB_WORKSPACE/saf-work/layout" "$GITHUB_WORKSPACE/saf-work/image-digest.txt"
+      - name: The Trivy DB, by digest
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/trivy-db.sh" fetch
+      - name: Java archives in the image (file names only)
+        id: javacheck
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/java-archives.sh" "$GITHUB_WORKSPACE/saf-work/layout"
+      - name: The Trivy Java DB, by digest
+        if: steps.javacheck.outputs.SAF_SCAN_JAVA == 'true'
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/trivy-db.sh" fetch java
+      - name: Trivy scan and the scan gate
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/scan.sh" "$GITHUB_WORKSPACE/saf-work/layout"
+      - name: Release inputs from platform.yaml
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENVIRONMENTS_JSON: ${{ needs.check.outputs.environments }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-manifest.sh" inputs
+      - name: What deploys (deploy.branches, the default branch)
+        id: decide
+        shell: bash
+        env:
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-manifest.sh" decide
+      - name: Release manifest
+        shell: bash
+        env:
+          SAF_CORE_REF: refs/tags/${{ needs.core.outputs.tag }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-manifest.sh" manifest
+      - name: What the deploy jobs check before they sign in
+        id: kept
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$(sha256sum "$GITHUB_WORKSPACE/saf-out/release-manifest/release-manifest.json" | cut -d' ' -f1)"
+          trivy="$(sha256sum "$GITHUB_WORKSPACE/saf-out/scan/trivy.json" | cut -d' ' -f1)"
+          image="$(sha256sum "$GITHUB_WORKSPACE/in/image/image.oci.tar" | cut -d' ' -f1)"
+          printf 'manifestSha256=%s\ntrivySha256=%s\nimageSha256=%s\n' "$manifest" "$trivy" "$image" >> "$GITHUB_OUTPUT"
+      - name: Keep scan
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan
+          path: saf-out/scan
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Keep release-manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-manifest
+          path: saf-out/release-manifest
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy-1:
+    name: ${{ matrix.job }}
+    needs: [core, check, scan]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && fromJSON(needs.check.outputs.deploy_1).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.deployBuildEnvironments == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.check.outputs.deploy_1).matrix }}
+    environment: ${{ matrix.githubEnvironment }}
+    concurrency:
+      group: saf-delivery-${{ matrix.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download scan
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan
+          path: in/scan
+      - name: Download image
+        if: needs.check.outputs.action == 'deliver' && matrix.promoteFrom == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: in/image
+      - name: Download the source environment's release result
+        if: needs.check.outputs.action == 'deliver' && matrix.sourceArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.sourceArtifact }}
+          path: in
+      - name: Download the preview
+        if: matrix.previewArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.previewArtifact }}
+          path: in
+      - name: The run and what the job scan kept, before the sign-in
+        shell: bash
+        env:
+          SAF_JOB: ${{ matrix.job }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+          SAF_TRIVY_SHA256: ${{ needs.scan.outputs.trivySha256 }}
+          SAF_IMAGE_SHA256: ${{ needs.scan.outputs.imageSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-stage.sh"
+      - name: Sign in as the app's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" read
+      - name: Production's scan gate, against today's instance settings
+        if: matrix.kind == 'prod'
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/gate.sh"
+      - name: Deploy
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/deploy.sh"
+      - name: Keep the release record
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" write
+      - name: The image this job pushed, to attest
+        id: subject
+        if: needs.check.outputs.action == 'deliver' && matrix.promoteFrom == ''
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-attest.sh"
+      - name: Attest the image's build provenance
+        if: steps.subject.outputs.attest == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.subject.outputs.subjectName }}
+          subject-digest: ${{ steps.subject.outputs.subjectDigest }}
+          push-to-registry: false
+      - name: Keep the release result
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.resultArtifact }}
+          path: saf-out/release-result
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Deploy event for the portal
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_JOB_STATUS: ${{ job.status }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/report.sh"
+
+  sources-2:
+    name: check
+    needs: [core, check, scan, deploy-1]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && fromJSON(needs.check.outputs.deploy_2).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      preview: ${{ steps.sources.outputs.preview }}
+      deploy: ${{ steps.sources.outputs.deploy }}
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download this run's release results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-result-*
+          path: in
+      - name: The level's entries whose source released this run's image
+        id: sources
+        shell: bash
+        env:
+          SAF_LEVEL: "2"
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_PREVIEW_MATRIX: ${{ needs.check.outputs.preview_2 }}
+          SAF_DEPLOY_MATRIX: ${{ needs.check.outputs.deploy_2 }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-sources.sh"
+
+  preview-2:
+    name: ${{ matrix.job }}
+    needs: [core, check, scan, sources-2]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && needs.sources-2.result == 'success' && fromJSON(needs.sources-2.outputs.preview).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sources-2.outputs.preview).matrix }}
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download scan
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan
+          path: in/scan
+      - name: The run and what the job scan kept, before the sign-in
+        shell: bash
+        env:
+          SAF_JOB: ${{ matrix.job }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+          SAF_TRIVY_SHA256: ${{ needs.scan.outputs.trivySha256 }}
+          SAF_IMAGE_SHA256: ${{ needs.scan.outputs.imageSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-stage.sh"
+      - name: Sign in as the app's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" read
+      - name: What approving would change
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/preview.sh"
+      - name: Keep the preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.resultArtifact }}
+          path: saf-out/preview
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy-2:
+    name: ${{ matrix.job }}
+    needs: [core, check, scan, sources-2, preview-2]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && needs.sources-2.result == 'success' && fromJSON(needs.sources-2.outputs.deploy).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sources-2.outputs.deploy).matrix }}
+    environment: ${{ matrix.githubEnvironment }}
+    concurrency:
+      group: saf-delivery-${{ matrix.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download scan
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan
+          path: in/scan
+      - name: Download image
+        if: needs.check.outputs.action == 'deliver' && matrix.promoteFrom == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: in/image
+      - name: Download the source environment's release result
+        if: needs.check.outputs.action == 'deliver' && matrix.sourceArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.sourceArtifact }}
+          path: in
+      - name: Download the preview
+        if: matrix.previewArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.previewArtifact }}
+          path: in
+      - name: The run and what the job scan kept, before the sign-in
+        shell: bash
+        env:
+          SAF_JOB: ${{ matrix.job }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+          SAF_TRIVY_SHA256: ${{ needs.scan.outputs.trivySha256 }}
+          SAF_IMAGE_SHA256: ${{ needs.scan.outputs.imageSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-stage.sh"
+      - name: Sign in as the app's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" read
+      - name: Production's scan gate, against today's instance settings
+        if: matrix.kind == 'prod'
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/gate.sh"
+      - name: Deploy
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/deploy.sh"
+      - name: Keep the release record
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" write
+      - name: Keep the release result
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.resultArtifact }}
+          path: saf-out/release-result
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Deploy event for the portal
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_JOB_STATUS: ${{ job.status }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/report.sh"
+
+  sources-3:
+    name: check
+    needs: [core, check, scan, deploy-2]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && fromJSON(needs.check.outputs.deploy_3).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      preview: ${{ steps.sources.outputs.preview }}
+      deploy: ${{ steps.sources.outputs.deploy }}
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download this run's release results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-result-*
+          path: in
+      - name: The level's entries whose source released this run's image
+        id: sources
+        shell: bash
+        env:
+          SAF_LEVEL: "3"
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_PREVIEW_MATRIX: ${{ needs.check.outputs.preview_3 }}
+          SAF_DEPLOY_MATRIX: ${{ needs.check.outputs.deploy_3 }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-sources.sh"
+
+  preview-3:
+    name: ${{ matrix.job }}
+    needs: [core, check, scan, sources-3]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && needs.sources-3.result == 'success' && fromJSON(needs.sources-3.outputs.preview).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sources-3.outputs.preview).matrix }}
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download scan
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan
+          path: in/scan
+      - name: The run and what the job scan kept, before the sign-in
+        shell: bash
+        env:
+          SAF_JOB: ${{ matrix.job }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+          SAF_TRIVY_SHA256: ${{ needs.scan.outputs.trivySha256 }}
+          SAF_IMAGE_SHA256: ${{ needs.scan.outputs.imageSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-stage.sh"
+      - name: Sign in as the app's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" read
+      - name: What approving would change
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/preview.sh"
+      - name: Keep the preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.resultArtifact }}
+          path: saf-out/preview
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy-3:
+    name: ${{ matrix.job }}
+    needs: [core, check, scan, sources-3, preview-3]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && needs.sources-3.result == 'success' && fromJSON(needs.sources-3.outputs.deploy).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sources-3.outputs.deploy).matrix }}
+    environment: ${{ matrix.githubEnvironment }}
+    concurrency:
+      group: saf-delivery-${{ matrix.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download scan
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan
+          path: in/scan
+      - name: Download image
+        if: needs.check.outputs.action == 'deliver' && matrix.promoteFrom == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: in/image
+      - name: Download the source environment's release result
+        if: needs.check.outputs.action == 'deliver' && matrix.sourceArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.sourceArtifact }}
+          path: in
+      - name: Download the preview
+        if: matrix.previewArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.previewArtifact }}
+          path: in
+      - name: The run and what the job scan kept, before the sign-in
+        shell: bash
+        env:
+          SAF_JOB: ${{ matrix.job }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+          SAF_TRIVY_SHA256: ${{ needs.scan.outputs.trivySha256 }}
+          SAF_IMAGE_SHA256: ${{ needs.scan.outputs.imageSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-stage.sh"
+      - name: Sign in as the app's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" read
+      - name: Production's scan gate, against today's instance settings
+        if: matrix.kind == 'prod'
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/gate.sh"
+      - name: Deploy
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/deploy.sh"
+      - name: Keep the release record
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" write
+      - name: Keep the release result
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.resultArtifact }}
+          path: saf-out/release-result
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Deploy event for the portal
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_JOB_STATUS: ${{ job.status }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/report.sh"
+
+  sources-4:
+    name: check
+    needs: [core, check, scan, deploy-3]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && fromJSON(needs.check.outputs.deploy_4).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      preview: ${{ steps.sources.outputs.preview }}
+      deploy: ${{ steps.sources.outputs.deploy }}
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download this run's release results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-result-*
+          path: in
+      - name: The level's entries whose source released this run's image
+        id: sources
+        shell: bash
+        env:
+          SAF_LEVEL: "4"
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_PREVIEW_MATRIX: ${{ needs.check.outputs.preview_4 }}
+          SAF_DEPLOY_MATRIX: ${{ needs.check.outputs.deploy_4 }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-sources.sh"
+
+  preview-4:
+    name: ${{ matrix.job }}
+    needs: [core, check, scan, sources-4]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && needs.sources-4.result == 'success' && fromJSON(needs.sources-4.outputs.preview).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sources-4.outputs.preview).matrix }}
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download scan
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan
+          path: in/scan
+      - name: The run and what the job scan kept, before the sign-in
+        shell: bash
+        env:
+          SAF_JOB: ${{ matrix.job }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+          SAF_TRIVY_SHA256: ${{ needs.scan.outputs.trivySha256 }}
+          SAF_IMAGE_SHA256: ${{ needs.scan.outputs.imageSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-stage.sh"
+      - name: Sign in as the app's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" read
+      - name: What approving would change
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/preview.sh"
+      - name: Keep the preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.resultArtifact }}
+          path: saf-out/preview
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy-4:
+    name: ${{ matrix.job }}
+    needs: [core, check, scan, sources-4, preview-4]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.attempt == github.run_attempt && needs.sources-4.result == 'success' && fromJSON(needs.sources-4.outputs.deploy).run && (needs.check.outputs.action == 'redeploy' || (needs.scan.result == 'success' && needs.scan.outputs.promote == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sources-4.outputs.deploy).matrix }}
+    environment: ${{ matrix.githubEnvironment }}
+    concurrency:
+      group: saf-delivery-${{ matrix.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Where core is released
+        shell: bash
+        env:
+          SAF_CORE_RELEASES: ${{ needs.core.outputs.releases }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/s/config/pipelines/inputs"
+          jq -n --arg releasesRepository "$SAF_CORE_RELEASES" '{$releasesRepository}' > "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json"
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI check built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.check.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep oras
+      - name: The platform data of this repository
+        shell: bash
+        env:
+          SAF_PLATFORM: ${{ vars.SAF_PLATFORM }}
+          SAF_PLATFORM_SHA256: ${{ needs.core.outputs.view }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" view
+      - name: Download release-manifest
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: in/release-manifest
+      - name: Download scan
+        if: needs.check.outputs.action == 'deliver'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan
+          path: in/scan
+      - name: Download image
+        if: needs.check.outputs.action == 'deliver' && matrix.promoteFrom == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: in/image
+      - name: Download the source environment's release result
+        if: needs.check.outputs.action == 'deliver' && matrix.sourceArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.sourceArtifact }}
+          path: in
+      - name: Download the preview
+        if: matrix.previewArtifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.previewArtifact }}
+          path: in
+      - name: The run and what the job scan kept, before the sign-in
+        shell: bash
+        env:
+          SAF_JOB: ${{ matrix.job }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_MANIFEST_SHA256: ${{ needs.scan.outputs.manifestSha256 }}
+          SAF_TRIVY_SHA256: ${{ needs.scan.outputs.trivySha256 }}
+          SAF_IMAGE_SHA256: ${{ needs.scan.outputs.imageSha256 }}
+          SAF_INPUT_ACTION: ${{ github.event.inputs.action }}
+          SAF_INPUT_TARGET_ENVIRONMENT: ${{ github.event.inputs.targetEnvironment }}
+          SAF_INPUT_SOURCE_RUN_ID: ${{ github.event.inputs.sourceRunId }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/delivery-stage.sh"
+      - name: Sign in as the app's delivery identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Going back, the release record of the earlier run
+        if: needs.check.outputs.action == 'redeploy'
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_TARGET_KIND: ${{ matrix.kind }}
+          SAF_SOURCE_RUN_ID: ${{ needs.check.outputs.sourceRunId }}
+          SAF_DEFAULT_BRANCH: ${{ needs.check.outputs.defaultBranch }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" read
+      - name: Production's scan gate, against today's instance settings
+        if: matrix.kind == 'prod'
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/gate.sh"
+      - name: Deploy
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_ACTION: ${{ needs.check.outputs.action }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/deploy.sh"
+      - name: Keep the release record
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/release-record.sh" write
+      - name: Keep the release result
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.resultArtifact }}
+          path: saf-out/release-result
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Deploy event for the portal
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SAF_SLUG: ${{ needs.check.outputs.slug }}
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_GITHUB_ENVIRONMENT: ${{ matrix.githubEnvironment }}
+          SAF_JOB_STATUS: ${{ job.status }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/report.sh"
