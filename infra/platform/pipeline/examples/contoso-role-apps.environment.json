@@ -1,0 +1,35 @@
+{
+  "prefix": "contoso",
+  "environmentName": "prod",
+  "environmentNaming": {
+    "convention": "role",
+    "role": "apps",
+    "token": "prod"
+  },
+  "environmentKind": "prod",
+  "location": "westeurope",
+  "vaultGeneration": 0,
+  "networkModes": {
+    "externalOnly": {
+      "network": "managed"
+    }
+  },
+  "hub": null,
+  "frontDoor": {
+    "environment": "prod",
+    "sku": "Premium",
+    "waf": {
+      "mode": "prevention",
+      "managedRuleSets": true
+    }
+  },
+  "logRetentionDays": 90,
+  "platformAlertEmails": [
+    "platform-team@contoso.com"
+  ],
+  "managedBy": "SAF",
+  "tags": {},
+  "platformJobsImageDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "entraProvisioningPrincipalId": "00000000-0000-0000-0000-00000000d101",
+  "portalIdentityPrincipalId": "00000000-0000-0000-0000-00000000e102"
+}

@@ -1,0 +1,31 @@
+{
+  "prefix": "contoso",
+  "environmentName": "platform",
+  "environmentNaming": {
+    "convention": "role",
+    "role": "platform",
+    "token": "prod"
+  },
+  "environmentKind": "prod",
+  "location": "westeurope",
+  "vaultGeneration": 0,
+  "networkModes": {},
+  "hub": null,
+  "frontDoor": {
+    "environment": "platform",
+    "sku": "Standard",
+    "waf": {
+      "mode": "prevention",
+      "managedRuleSets": false
+    }
+  },
+  "logRetentionDays": 90,
+  "platformAlertEmails": [
+    "platform-team@contoso.com"
+  ],
+  "managedBy": "SAF",
+  "tags": {},
+  "platformJobsImageDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "entraProvisioningPrincipalId": "00000000-0000-0000-0000-00000000d101",
+  "portalIdentityPrincipalId": "00000000-0000-0000-0000-00000000e102"
+}

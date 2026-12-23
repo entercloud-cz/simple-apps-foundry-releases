@@ -1,0 +1,41 @@
+{
+  "$comment": "Core images pinned by this core release (ADR-0030, ADR-0065). The registry is instance config (coreImages.registry); the digest is the integrity anchor, and revision the commit core CI built the image from. A release pins the builds of its release branch with tools/scripts/release-images.mjs pin; core-release checks the pins (release-images.mjs check) and copies them to the public packages (docs/runbooks/release-core.md).",
+  "formatVersion": 1,
+  "images": {
+    "saf-placeholder": {
+      "repository": "saf-placeholder",
+      "digest": "sha256:10020716ca0e5510e4f229b9c0187dd827f0c95f0460749936f8fcc8a75b298f",
+      "runtime": {
+        "port": 8080,
+        "livenessPath": "/healthz",
+        "readinessPath": "/readyz"
+      },
+      "revision": "410266a7b5a8ec33cd3e7ff1619e053c9156c862"
+    },
+    "saf-jobs": {
+      "repository": "saf-jobs",
+      "digest": "sha256:3cc262b89072f2cf4be9afc39b2af4569af789a9540fd46db76406ac8cb16985",
+      "revision": "410266a7b5a8ec33cd3e7ff1619e053c9156c862"
+    },
+    "saf-portal": {
+      "repository": "saf-portal",
+      "digest": "sha256:8ba05979f9f0a6fa026a375046cf9681a55cc12038b50be4b3c9c259c334f49b",
+      "runtime": {
+        "port": 8080,
+        "livenessPath": "/healthz",
+        "readinessPath": "/readyz"
+      },
+      "revision": "86cf36f5792fcbb491dc03a88e2bba44948bbbd1"
+    },
+    "saf-demo": {
+      "repository": "saf-demo",
+      "digest": "sha256:308bb919627a33a0add6942bb12ae0c2770d7819be5b8ac465134e1a938c7a5a",
+      "runtime": {
+        "port": 8080,
+        "livenessPath": "/healthz",
+        "readinessPath": "/healthz"
+      },
+      "revision": "86cf36f5792fcbb491dc03a88e2bba44948bbbd1"
+    }
+  }
+}

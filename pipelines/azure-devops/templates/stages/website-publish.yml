@@ -1,0 +1,98 @@
+# The stages of a public website (ADR-0080, amended 2026-11-29): which content goes where, decided from
+# the run itself, never from a parameter that could skip a check.
+#
+# A website has exactly one environment (app-delivery.yml's guard; validate-run against app.yaml) and no
+# promotion, verify or preview chain. Its run is ONE stage:
+#
+#   action deliver, Build.SourceBranch = the app's default branch   stage deploy_<env>: the live website
+#   action deliver, Build.SourceBranch = refs/heads/draft            stage draft_<env>: the draft account
+#   action deliver, any other branch                                 stage refuse_<env>: fails, touches nothing
+#   action redeploy (the portal's "go back", sourceRunId N)          stage deploy_<env>: run N's content,
+#                                                                    live (a draft is never redeployed)
+#
+# Build.SourceBranch is set by Azure DevOps from the push that triggered the run (for a run triggered by the
+# app repository resource: that repository's branch, at compile time and at runtime; sandbox WEB-11,
+# 2026-11-30); nothing in the app repository or a parameter sets it. The publish job checks it again at
+# runtime together with the app ref it checked out (scripts/website-publish.sh validate), so a hand-queued run
+# with another app branch fails before any Azure call. Every branch must compile: Azure DevOps evaluates the
+# repository trigger by compiling the pipeline without the pushing branch, and a template error there drops
+# the trigger without a trace.
+#
+# The parameters are exactly the five of app-delivery.yml, so convertToJson(parameters) is what
+# `platform pipeline validate-run` expects (scripts/website-publish.sh validate, source-run.sh validate).
+
+parameters:
+  - name: app
+    type: object
+  - name: environments
+    type: object
+  - name: action
+    type: string
+    default: deliver
+    values:
+      - deliver
+      - redeploy
+  - name: targetEnvironment
+    type: string
+    default: none
+  - name: sourceRunId
+    type: number
+    default: 0
+
+stages:
+  - ${{ each env in parameters.environments }}:
+    - ${{ if eq(parameters.action, 'redeploy') }}:
+      - template: website-stage.yml
+        parameters:
+          app: ${{ parameters.app }}
+          environment: ${{ env }}
+          action: redeploy
+          sourceRunId: ${{ parameters.sourceRunId }}
+          stage: deploy
+          runParameters: ${{ convertToJson(parameters) }}
+    - ${{ elseif eq(variables['Build.SourceBranch'], parameters.app.defaultBranch) }}:
+      - template: website-stage.yml
+        parameters:
+          app: ${{ parameters.app }}
+          environment: ${{ env }}
+          action: deliver
+          sourceRunId: 0
+          stage: deploy
+          runParameters: ${{ convertToJson(parameters) }}
+    - ${{ elseif eq(variables['Build.SourceBranch'], 'refs/heads/draft') }}:
+      - template: website-stage.yml
+        parameters:
+          app: ${{ parameters.app }}
+          environment: ${{ env }}
+          action: deliver
+          sourceRunId: 0
+          stage: draft
+          runParameters: ${{ convertToJson(parameters) }}
+    - ${{ else }}:
+      # Not a compile-time error: Azure DevOps compiles the pipeline without the pushing branch when it evaluates the
+      # repository trigger, and an error there drops the trigger silently, so no push would ever publish (sandbox
+      # WEB-11, 2026-11-30). The trigger lists only the two branches; a run queued by hand from another branch ends
+      # here: one job, no checkout, no environment, no service connection, and it fails.
+      - stage: refuse_${{ env.name }}
+        displayName: Nothing to publish (not the default branch or draft)
+        dependsOn: []
+        isSkippable: false
+        pool:
+          name: Azure Pipelines
+          vmImage: ubuntu-24.04
+        jobs:
+          - job: refuse
+            displayName: A website publishes only its default branch and draft
+            pool:
+              name: Azure Pipelines
+              vmImage: ubuntu-24.04
+            timeoutInMinutes: 5
+            steps:
+              - checkout: none
+              - bash: |
+                  echo "##vso[task.logissue type=error]a website publishes only its default branch (the live website) and the branch draft (its draft)"
+                  exit 1
+                displayName: Refuse another branch
+                target:
+                  commands: restricted
+                  settableVariables: none

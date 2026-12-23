@@ -1,0 +1,2811 @@
+# Core's provisioning workflow on a GitHub instance (ADR-0090 section 1; ADR-0032, ADR-0048, ADR-0050): the twin of Azure
+# DevOps' app-provisioning.yml (\platform\provisioning), with the same scripts (pipelines/shared/scripts/provisioning/*.sh).
+# Never runs in core's own repository: it is called (workflow_call) by an instance's platform-config, from the file
+# `platform generate` writes (.github/workflows/provisioning.yml), at the instance core's release tag:
+#
+#   on:
+#     push:                                       # a merge that changes apps/, its inputs (ADR-0074) or the caller
+#       branches: [<default branch>]
+#       paths: [apps/**, pipelines/inputs/provisioning.json, .github/workflows/provisioning.yml]
+#     workflow_dispatch:                          # by hand and from the portal: the parameters of Azure DevOps
+#       inputs: { scope: changed | all, upgrade: none | all | <slugs> }
+#     schedule: [<the maintenance window's start>]   # the window's fallback (ADR-0083 section 9)
+#   permissions: {}
+#   jobs:
+#     provisioning:
+#       uses: <org>/<prefix>-core/.github/workflows/saf-provisioning.yml@<coreVersion>
+#       permissions: { contents: read, actions: read, id-token: write }
+#
+# The dispatch's inputs come from the caller's event (github.event.inputs, ADR-0090 section 1); a merge and the schedule
+# run with scope changed and upgrade none. Both only widen a run (ADR-0046, ADR-0049); validate-run checks upgrade.
+#
+# Jobs, each named by its step (ADR-0090 section 13: provisioning-stages.ts; the portal reads a run's steps by job name
+# and takes the jobs of one name as one step):
+#
+#   core ──► validate ──┬─► plan (one entry per environment) ──┬─► decide ──► azure_1 ─► … ─► azure_4 ──┬─► github_repository
+#                       └─► plan_github ───────────────────────┘                                      └─► entra_plan ─► entra_changes ─► entra
+#
+#   github_repository, entra ──► azure_post_1 ─► … ─► azure_post_4 ──┬─► github_delivery ──────────────┬─► report
+#                                                                    └─► registry_1 ─► … ─► registry_4 ─┴─► record_1 ─► … ─► record_4
+#
+#   (azure_post_1 after github_repository, entra_plan and entra; report and record_1 each after github_delivery and
+#   registry_4; record beside report, as on Azure DevOps.)
+#
+#   A per-environment step is one job per level of the promotion chain (`{job}_{n}`, n = 1 to 4, ADR-0090 section 2): a
+#   matrix of that level's environments and their batches. Level n needs level n-1 and is otherwise level 1's copy (rule
+#   W29); every job also needs everything its step reads (W30: record and report after every job they report on).
+#
+#   core         `validate`. First the ref: a run from anything but platform-config's default branch fails here, before
+#                this job asks for a token and before any job signs in (US17.11). Then this run's own commit of core,
+#                from the job's OIDC token (job_workflow_sha; audience saf-core, which no Azure credential accepts): the
+#                release tag fetched anonymously from the public releases repository (platform-config's
+#                pipelines/inputs/core.json) must be exactly that commit (ADR-0081 section 4). The caller must be
+#                platform-config's .github/workflows/provisioning.yml. Outputs the commit and the tag.
+#   validate     `validate`, no credentials: first the platform CLI, built once for the run from this core (artifact
+#                platform_cli, its SHA-256 the output cliSha256), before any step reads platform-config's data; then
+#                validate-run, instance.yaml, generate --check, the apps and their unit inputs (provisioning/validate.sh,
+#                artifact plan); then the plan's matrix from `platform pipeline provisioning-names` (the caller's file
+#                must be the workflow it names): one entry per environment with its GitHub environment
+#                provisioning-{env} and the federated credential its provisioning identity signs in with (output plan),
+#                and the GitHub environment github and the credential of the automation App's signer (output automation:
+#                no name is built in this file). Last, with the run's token (actions: read), `platform pipeline
+#                environments-check --workflow provisioning` reads every GitHub environment the run names and fails when
+#                one is missing or differs from what `platform github bootstrap --phase environments` writes (ADR-0090
+#                section 15). Its output `attempt`: the jobs that name an environment run only in that run attempt.
+#   plan         `plan`, a matrix of every environment (the host's too), each in its provisioning-{env}, signed in as
+#                that environment's provisioning identity (ADR-0090 section 4): the state of every app there, read in
+#                lists (provisioning/plan.sh, ADR-0050) -> artifact plan_{env}. One environment's failure doesn't stop
+#                the others (fail-fast false): its apps are then not planned there, and report fails the run.
+#   plan_github  `plan`, in the environment github, signed in as the automation App's signer (ADR-0090 section 4): the
+#                run's token (actions: read) reads the last hour's provisioning runs and the plans they admitted, for
+#                GitHub's write budget (section 16), and the automation App reads its installation (section 6), its JWT
+#                signed in the App keys vault (provisioning/plan-github.sh) -> artifact last_hour.
+#   decide       `plan`: first, before its sign-in, `platform provisioning plan-units` from this run's files only
+#                (validate's plan, every plan_{env}, last_hour, this run's ID and attempt) decides which units run, what
+#                GitHub's write budget admits and the batches of every unit job (provisioning/decide.sh) -> artifact units
+#                (units/units.json, which the portal reads too), and the matrices of the unit jobs as its outputs
+#                (matrix_<step> and matrix_<step><level>, units.json github.matrices). Then, in the portal host's
+#                provisioning-{env} as its provisioning identity (validate's output host, ADR-0090 section 4), the host's
+#                Entra plan: the entra units that run without their landing zone, compared with their records
+#                (provisioning/entra-plan.sh phase plan, ADR-0050) -> units/entra in the same artifact; the comparison
+#                has a timeout below the job's, so one that hangs fails its step and units is still kept. Its output
+#                planned: decide.sh and the upload of units succeeded; every unit job runs on it, not on decide's result,
+#                so one app's failed Entra plan holds back no other app (Azure DevOps' stages read decide's outputs
+#                alike). Also after a failed plan of one environment, as on Azure DevOps; only in the attempt validate ran
+#                in, as plan.
+#   azure_{n}    `azure_{env}`, the landing zones' first pass of level n's environments (the unit lz,
+#                provisioning/azure.sh), in batches (ADR-0090 sections 2 and 3): a matrix of decide's
+#                matrix_landingZones{n}, each entry named by its step and environment (`name: ${{ matrix.job }}`), in its
+#                environment's provisioning-{env}, signed in as that environment's provisioning identity with the
+#                entry's credential (section 4) -> artifacts azure_{env}-b{n}. An app whose landing zone in its source
+#                environment isn't ok in this run is skipped (prov_lz_ok, from the batches of the levels before).
+#   github_repository, github_delivery
+#                `repository` and `delivery`, the unit github in batches (ADR-0090 sections 3, 5 and 16): a matrix of
+#                decide's matrix_repository (matrix_delivery), each entry named by its step (`name: ${{ matrix.job }}`),
+#                in the environment github, signed in as the automation App's signer (provisioning/github.sh): the
+#                repository, its environments and their variables (the delivery identities of every landing zone),
+#                protection, the team (phase repository, after every level's landing zones), then the platform data,
+#                the seed and the team's write (phase delivery, after every level's releases) -> artifacts
+#                github_repository-b{n} (status/{slug}.json, and ids/{slug}.json, the repository's and owner's IDs that
+#                azure_post_{env}'s unit federation reads) and github_delivery-b{n} (status/{slug}.json). An app whose
+#                unit github waits for its upgrade while federation runs only reads those IDs there (`--action ids`,
+#                writes nothing; ADR-0092 section 1). A retired app's repository gets its Actions switched off there,
+#                a cancelled one's on again (`--action retire|restore`, the switch alone; section 3). A batch of apps
+#                that only wait for the first repository calls nothing and doesn't sign in (its entry's signIn).
+#   entra_plan   `entra_plan`, the Entra plan of the entra units whose landing zone runs too (a new app or environment;
+#                ADR-0050), after every level's landing zones, whose outputs it reads (provisioning/entra-plan.sh phase
+#                landing), in batches of decide's matrix_entraPlan, each in the portal host's provisioning-{env} as its
+#                provisioning identity with the entry's names (section 4) -> artifacts entra_plan-b{n}.
+#   entra_changes
+#                `entra_plan`, the step whose decision it completes: after every batch of entra_plan, no credential and
+#                no environment, the planned changes of both Entra plans (decide's units/entra and this attempt's
+#                finished batches entra_plan-b{n}; `platform provisioning entra-changes`, the definition entra.sh acts
+#                on) -> the output matrix_entra: decide's matrix_entra with each entry's apps narrowed to those with a
+#                change in its environment, an entry without one left out, its batch number and artifact kept
+#                (provisioning/entra-changes.sh). Azure DevOps decides the same in its stage entra_plan (entraNeeded).
+#   entra        `entra`, the app registrations, Easy Auth secrets (written by the kvset job of the app's environment,
+#                ADR-0035, ADR-0041) and app groups the Entra plans planned (provisioning/entra.sh), in batches of
+#                entra_changes' matrix_entra, so only of an environment with a change and only its apps with one, each
+#                batch one environment's, in that environment's platform-entra-{env} as the Entra provisioning identity
+#                with the entry's credential github-entra-{env} (section 4): with approvals.entraChanges separate after
+#                that environment's review, one per batch with a change, with pullRequest without one, the reviewed pull
+#                request being the approval (ADR-0051, ADR-0081 section 8) -> artifacts entra-b{n}.
+#   azure_post_{n}
+#                `azure_post_{env}`, level n's landing zones' second pass, custom domains, releases, the delivery
+#                identity's credentials (the unit federation, after github_repository, section 11) and, in the portal
+#                host's, the portal-side endpoints (provisioning/azure-post.sh), in batches of decide's
+#                matrix_releases{n} as azure_{n} -> artifacts azure_post_{env}-b{n}.
+#   registry_{n} `registry_{env}`, the registry image purge of level n's build environments, only in the maintenance
+#                window (provisioning/registry.sh, ADR-0059), in batches of decide's matrix_registry{n} -> artifacts
+#                registry_{env}-b{n}. Only level 1 has build environments; its copies run nothing.
+#   record_{n}   `record_{env}`, the tags saf-u-<unit> of level n's environments for the units that finished,
+#                saf-u-github and saf-u-federation too (provisioning/record.sh, ADR-0048 section 3), in batches of
+#                decide's matrix_record{n}; no artifact. Beside report, after everything it records.
+#   report      `report`, no credential: the status of every app, the units that ran and why, the write budget
+#                (provisioning/report.sh) -> artifact report and the run's summary. It fails the run when an app failed or
+#                a batch ended without its statuses (no marker batches/<n> in its artifact; a registry purge's: a warning).
+#
+# Every unit job runs only when decide kept its plan (its output planned: a run that leaves no artifact units counts 0
+# in the next run's write budget), with validate's success, in validate's attempt, and after a failure elsewhere
+# (!cancelled(), rule W28): an app waits or fails alone, and a failed level holds back only its own apps in the next.
+# One batch at a time (max-parallel: 1):
+# GitHub's write budget in the jobs github_* (section 16), and in the Azure jobs the locks of a stage, which hold within
+# one job only (prov_lock: one Front Door profile, the portal's subnet and DNS zone, one platform job; ADR-0046), and
+# ARM's request limits, which PROV_PARALLEL_MAX keeps per job.
+#
+# Every job after `core` fetches core again and checks it against `core`'s commit (the inline block between
+# `# >>> core fetch` and `# <<< core fetch`, the same text in every job of every core workflow, W22); everything after
+# it is pipelines/shared/scripts/core-job.sh: the CLI validate built, checked by its SHA-256 (W23), the pinned tools,
+# `platform instance facts` and the provisioning script.
+#
+# A job passes data to the next only as an output or an artifact. Rules (pipelines/github/tests/check-workflows.py):
+# W01-W25 as for every core workflow, the ref check of W17 and the run-origin rule of W20 as in the platform workflow
+# (but the dispatch's inputs scope and upgrade), W26 (the jobs and their names: GITHUB_SINGLE_JOBS, GITHUB_PLAN_READ_JOB,
+# GITHUB_BATCH_JOBS and GITHUB_LEVEL_JOBS of the CLI's src/github/batches.ts, the step names of
+# src/provisioning-stages.ts; the environments and credentials from validate's outputs and the matrix entries, the
+# batches from decide's, Entra's from entra_changes; one sign-in per job, then only its script and uploads), W27 (the
+# caller), W28 (a unit job runs only on decide's plan and validate's success, and
+# !cancelled()), W29 (a level's job is level 1's copy) and W30 (what each job needs and downloads).
+#
+# Verify in sandbox: GH-31 (the jobs of a run, matrix entries named by matrix.job, artifacts of a matrix and of a run in
+# progress, a download pattern that matches nothing yet, the schedule's event naming the default branch, decide's
+# outputs of up to 1 MB each, a matrix's max-parallel: 1, the App's read of its installation from the environment
+# github, a level's jobs skipped and the next level's run, a step skipped by `if: ${{ matrix.signIn }}`) and GH-43 (a
+# failed job's outputs read by the jobs after it, decide's planned; a step's timeout-minutes failing that step, the later
+# `success() || failure()` steps still running; entra_changes' matrix_entra; the review of platform-entra-{env} per
+# batch with approvals.entraChanges separate).
+name: SAF provisioning
+
+on:
+  workflow_call: {}
+
+permissions: {}
+
+concurrency:
+  # One provisioning run at a time, a newer one waiting (Azure DevOps' Exclusive lock, runLatest): GitHub keeps one
+  # pending run and cancels an older pending one; a running one is never cancelled. Only a run from the default branch
+  # joins that group: a run from any other ref gets a group of its own (its run ID), so it fails at core (W17) without
+  # cancelling a pending run of the default branch (rule W17).
+  group: saf-provisioning-${{ github.workflow }}${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && format('-run-{0}', github.run_id) || '' }}
+  cancel-in-progress: false
+
+jobs:
+  core:
+    name: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha: ${{ steps.core.outputs.sha }}
+      tag: ${{ steps.core.outputs.tag }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        id: core
+        shell: bash
+        env:
+          SAF_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # 0. The ref, before anything else (US17.11): platform-config's default branch, the one its rulesets protect.
+          #    GitHub sets the caller's ref (GITHUB_REF, GITHUB_WORKFLOW_REF), and the caller's event names the
+          #    repository's default branch (a push, a run by hand and the schedule carry it; Verify in sandbox: GH-31).
+          #    A run from another branch, a tag or a pull request ends here, before this job asks for a token.
+          [[ ${SAF_DEFAULT_BRANCH:-} =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || fail "this run's event names no default branch of platform-config"
+          [ "$GITHUB_REF" = "refs/heads/$SAF_DEFAULT_BRANCH" ] && [ "${GITHUB_WORKFLOW_REF##*@}" = "$GITHUB_REF" ] \
+            || fail "this run is not on platform-config's default branch $SAF_DEFAULT_BRANCH: the provisioning workflow runs only from it"
+          # 1. This run's commit of core: the job's own OIDC token, with an audience no Azure credential accepts.
+          resp="$(curl --fail --silent --show-error --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=saf-core")"
+          payload="$(jq -er .value <<< "$resp" | cut -d. -f2 | tr '_-' '/+')"
+          while [ $((${#payload} % 4)) -ne 0 ]; do payload="$payload="; done
+          claims="$(base64 -d <<< "$payload")"
+          ref="$(jq -er .job_workflow_ref <<< "$claims")"
+          sha="$(jq -er .job_workflow_sha <<< "$claims")"
+          [[ $ref =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/saf-provisioning\.yml@refs/tags/([^/]+)$ ]] \
+            || fail "this run is not core's saf-provisioning.yml at a release tag"
+          tag="${BASH_REMATCH[1]}"
+          # 2. The caller: platform-config's provisioning.yml on a branch (validate compares it with the CLI's name too).
+          [[ $GITHUB_WORKFLOW_REF =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/provisioning\.yml@refs/heads/ ]] \
+            || fail "the caller is not platform-config's .github/workflows/provisioning.yml on a branch"
+          # 3. The release (the tag of the token's job_workflow_ref) at the token's commit (job_workflow_sha).
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+          printf 'sha=%s\ntag=%s\n' "$sha" "$tag" >> "$GITHUB_OUTPUT"
+          echo "core $tag at $sha"
+
+  validate:
+    name: validate
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      plan: ${{ steps.names.outputs.plan }}
+      host: ${{ steps.names.outputs.host }}
+      automation: ${{ steps.names.outputs.automation }}
+      cliSha256: ${{ steps.cli.outputs.cliSha256 }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: The pinned tools and the platform CLI, built once for this run
+        id: cli
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" build node
+      - name: Keep platform_cli
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform_cli
+          path: saf-out/platform_cli
+          retention-days: 30
+          if-no-files-found: error
+      - name: Validate the run, instance.yaml and the apps
+        shell: bash
+        env:
+          SAF_SCOPE: ${{ github.event.inputs.scope || 'changed' }}
+          SAF_UPGRADE: ${{ github.event.inputs.upgrade || 'none' }}
+          SAF_CORE_REF: refs/tags/${{ needs.core.outputs.tag }}
+          SAF_SOURCE_BRANCH: ${{ github.ref }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/validate.sh
+      - name: Keep plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: saf-out/plan
+          retention-days: 30
+          if-no-files-found: error
+      - name: The plan's environments
+        id: names
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          # The matrix of the plan's read: per environment its GitHub environment and federated credential, as the CLI
+          # names them (src/github/names.ts, held equal to naming.bicep); the portal host's, where decide signs in for the
+          # host's Entra plan; and the GitHub environment and credential of the automation App's signer (ADR-0090 section
+          # 4). Only these values leave the job.
+          out="$RUNNER_TEMP/provisioning-names.json"
+          node "$GITHUB_WORKSPACE/s/core/tools/platform-cli/dist/src/cli.js" pipeline provisioning-names --instance "$GITHUB_WORKSPACE/s/config/instance.yaml" --output "$out"
+          [[ $GITHUB_WORKFLOW_REF =~ /(\.github/workflows/[A-Za-z0-9._-]+)@ ]] || fail "no caller file in the workflow reference"
+          [ "${BASH_REMATCH[1]}" = "$(jq -er .workflow "$out")" ] || fail "the caller's file is not the provisioning workflow instance.yaml names"
+          plan="$(jq -ce .plan "$out")"
+          host="$(jq -ce .host "$out")"
+          automation="$(jq -ce .automation "$out")"
+          printf 'plan=%s\nhost=%s\nautomation=%s\n' "$plan" "$host" "$automation" >> "$GITHUB_OUTPUT"
+      - name: The GitHub environments this run names, as the platform writes them
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node "$GITHUB_WORKSPACE/s/core/tools/platform-cli/dist/src/cli.js" pipeline environments-check --instance "$GITHUB_WORKSPACE/s/config/instance.yaml" --workflow provisioning
+
+  plan:
+    name: ${{ matrix.job }}
+    needs: [core, validate]
+    if: needs.validate.outputs.attempt == github.run_attempt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.validate.outputs.plan) }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Read the state of the apps in the environment (lists, ADR-0050)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/plan.sh
+      - name: Keep the environment's plan
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  plan_github:
+    name: plan
+    needs: [core, validate]
+    if: needs.validate.outputs.attempt == github.run_attempt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ fromJSON(needs.validate.outputs.automation).githubEnvironment }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Sign in as the automation App's signer
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: The last hour's provisioning runs (GitHub's write budget) and the automation App's installation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAF_SERVICE_CONNECTION: ${{ fromJSON(needs.validate.outputs.automation).credential }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/plan-github.sh
+      - name: Keep last_hour
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: last_hour
+          path: saf-out/last_hour
+          retention-days: 30
+          if-no-files-found: error
+
+  decide:
+    name: plan
+    needs: [core, validate, plan, plan_github]
+    # After a failed plan of one environment too (its apps are then not planned there, report fails the run), as on
+    # Azure DevOps; never without validate's success or without the read of the last hour, and only in the attempt
+    # validate ran in (W26): a job re-run alone ("Re-run failed jobs") would otherwise decide on an earlier attempt's
+    # last_hour and plans. A re-run that skips it decides nothing; "Re-run all jobs" plans again (ADR-0090 section 15).
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.plan_github.result == 'success' && needs.validate.outputs.attempt == github.run_attempt }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The portal host's provisioning-{env}, as its provisioning identity (ADR-0090 section 4), for the host's Entra plan
+    # after the decision: the Entra records groups are in its subscription (ADR-0063). The step decide runs before the
+    # sign-in, as on Azure DevOps (ADR-0050).
+    environment: ${{ fromJSON(needs.validate.outputs.host).githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    # The matrices of the unit jobs (units.json github.matrices, ADR-0090 sections 2 and 3), as decide.sh writes them:
+    # {run, matrix}, each at most 1 MB (GitHub's limit of an output; the CLI's tests hold 300 apps in 20 environments
+    # below it). planned: the plan is kept (decide.sh and the upload of units succeeded); the unit jobs run on it, not on
+    # this job's result, so the host's Entra plan failing for one app holds back no other app (hard rule 10; Azure DevOps'
+    # stages read decide's outputs the same way, ADR-0050). Whether that Entra plan planned a change the job
+    # entra_changes reads from units/entra, after the landing zones' Entra plan.
+    outputs:
+      planned: ${{ steps.decide.outcome == 'success' && steps.units.outcome == 'success' && 'true' || '' }}
+      matrix_landingZones1: ${{ steps.decide.outputs.matrix_landingZones1 }}
+      matrix_landingZones2: ${{ steps.decide.outputs.matrix_landingZones2 }}
+      matrix_landingZones3: ${{ steps.decide.outputs.matrix_landingZones3 }}
+      matrix_landingZones4: ${{ steps.decide.outputs.matrix_landingZones4 }}
+      matrix_repository: ${{ steps.decide.outputs.matrix_repository }}
+      matrix_entraPlan: ${{ steps.decide.outputs.matrix_entraPlan }}
+      matrix_entra: ${{ steps.decide.outputs.matrix_entra }}
+      matrix_releases1: ${{ steps.decide.outputs.matrix_releases1 }}
+      matrix_releases2: ${{ steps.decide.outputs.matrix_releases2 }}
+      matrix_releases3: ${{ steps.decide.outputs.matrix_releases3 }}
+      matrix_releases4: ${{ steps.decide.outputs.matrix_releases4 }}
+      matrix_delivery: ${{ steps.decide.outputs.matrix_delivery }}
+      matrix_registry1: ${{ steps.decide.outputs.matrix_registry1 }}
+      matrix_registry2: ${{ steps.decide.outputs.matrix_registry2 }}
+      matrix_registry3: ${{ steps.decide.outputs.matrix_registry3 }}
+      matrix_registry4: ${{ steps.decide.outputs.matrix_registry4 }}
+      matrix_record1: ${{ steps.decide.outputs.matrix_record1 }}
+      matrix_record2: ${{ steps.decide.outputs.matrix_record2 }}
+      matrix_record3: ${{ steps.decide.outputs.matrix_record3 }}
+      matrix_record4: ${{ steps.decide.outputs.matrix_record4 }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download last_hour
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: last_hour
+          path: in/last_hour
+      - name: Decide which units run
+        id: decide
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/decide.sh
+      - name: Sign in as the portal host's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # Its own timeout, below the job's: a comparison that hangs fails this step, and units is kept all the same (a job's
+      # timeout would cancel the job before the upload, and no unit job would run).
+      - name: Compare the Entra registrations whose landing zone doesn't run with their records
+        timeout-minutes: 50
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ fromJSON(needs.validate.outputs.host).environment }}
+          SAF_SERVICE_CONNECTION: ${{ fromJSON(needs.validate.outputs.host).credential }}
+          SAF_ENTRA_PHASE: plan
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/entra-plan.sh
+      - name: Keep units
+        id: units
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: units
+          path: saf-out/units
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 1: the landing zones' first pass of the level's environments (provisioning/azure.sh).
+  azure_1:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_landingZones1).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_landingZones1).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones, first pass (the unit lz)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 2: azure_1's copy (rule W29).
+  azure_2:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_landingZones2).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_landingZones2).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones, first pass (the unit lz)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 3: azure_1's copy (rule W29).
+  azure_3:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_2]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_landingZones3).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_landingZones3).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones, first pass (the unit lz)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 4: azure_1's copy (rule W29).
+  azure_4:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_3]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_landingZones4).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_landingZones4).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones, first pass (the unit lz)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  github_repository:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_repository).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    environment: ${{ fromJSON(needs.validate.outputs.automation).githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_repository).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Sign in as the automation App's signer
+        if: ${{ matrix.signIn }}
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: The apps' repositories, their environments and the team (the unit github, phase repository)
+        shell: bash
+        env:
+          SAF_GITHUB_PHASE: repository
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+          SAF_SERVICE_CONNECTION: ${{ fromJSON(needs.validate.outputs.automation).credential }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/github.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # The Entra plan of the entra units whose landing zone runs too (a new app or environment), after every level's
+  # landing zones, whose outputs it reads (provisioning/entra-plan.sh, phase landing; ADR-0050); the others' was decide's.
+  entra_plan:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_entraPlan).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_entraPlan).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Sign in as the portal host's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Compare the Entra registrations of the new landing zones with their records
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ fromJSON(needs.validate.outputs.host).environment }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_ENTRA_PHASE: landing
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/entra-plan.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # The Entra changes both Entra plans planned, after every batch of entra_plan (provisioning/entra-changes.sh): decide's
+  # matrix_entra narrowed to the apps with a change in each entry's environment, an entry without one left out, as the
+  # job entra's matrix (output matrix_entra; batch numbers and artifacts kept). Named by the step whose decision it
+  # completes. No credential and no environment: it reads two artifacts and sets one output. So with
+  # approvals.entraChanges separate a review is asked only of an environment with a change (ADR-0051, ADR-0085: one
+  # administrator), and an Entra plan that failed or didn't finish for one app leaves only that app out.
+  entra_changes:
+    name: entra_plan
+    needs: [core, validate, decide, entra_plan]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_entra).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      matrix_entra: ${{ steps.changes.outputs.matrix_entra }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: The planned Entra changes, the job entra's matrix
+        id: changes
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/entra-changes.sh
+
+  # The app registrations, the Easy Auth secrets (through the kvset jobs) and the app groups the Entra plans planned
+  # (provisioning/entra.sh), one environment's batches each in its own GitHub environment as the Entra provisioning
+  # identity (ADR-0090 section 4): with approvals.entraChanges separate after that environment's review, with
+  # pullRequest without one (ADR-0051). Only the batches entra_changes kept: the apps with a planned change.
+  entra:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, entra_changes]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && needs.entra_changes.result == 'success' && fromJSON(needs.entra_changes.outputs.matrix_entra).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.entra_changes.outputs.matrix_entra).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Sign in as the Entra provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Entra app registrations, Easy Auth secrets and app groups
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ fromJSON(needs.validate.outputs.host).environment }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+          SAF_BATCH_ENV: ${{ matrix.environment }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/entra.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 1: the second pass, custom domains, releases, the delivery identity's credentials and the portal-side endpoints (provisioning/azure-post.sh).
+  azure_post_1:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_releases1).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_releases1).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones' second pass, releases, delivery credentials, portal-side endpoints
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure-post.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 2: azure_post_1's copy (rule W29).
+  azure_post_2:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra, azure_post_1]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_releases2).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_releases2).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones' second pass, releases, delivery credentials, portal-side endpoints
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure-post.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 3: azure_post_1's copy (rule W29).
+  azure_post_3:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra, azure_post_2]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_releases3).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_releases3).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones' second pass, releases, delivery credentials, portal-side endpoints
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure-post.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 4: azure_post_1's copy (rule W29).
+  azure_post_4:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra, azure_post_3]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_releases4).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_releases4).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Landing zones' second pass, releases, delivery credentials, portal-side endpoints
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/azure-post.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  github_delivery:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, github_repository, azure_post_1, azure_post_2, azure_post_3, azure_post_4]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_delivery).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    environment: ${{ fromJSON(needs.validate.outputs.automation).githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_delivery).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node bicep
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Sign in as the automation App's signer
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: The apps' platform data, seed and the team's write (the unit github, phase delivery)
+        shell: bash
+        env:
+          SAF_GITHUB_PHASE: delivery
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+          SAF_SERVICE_CONNECTION: ${{ fromJSON(needs.validate.outputs.automation).credential }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/github.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 1: the registry image purge of the level's build environments (provisioning/registry.sh).
+  registry_1:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_post_1, azure_post_2, azure_post_3, azure_post_4]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_registry1).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_registry1).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Purge old images (ADR-0059)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/registry.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 2: registry_1's copy (rule W29).
+  registry_2:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_post_1, azure_post_2, azure_post_3, azure_post_4, registry_1]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_registry2).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_registry2).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Purge old images (ADR-0059)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/registry.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 3: registry_1's copy (rule W29).
+  registry_3:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_post_1, azure_post_2, azure_post_3, azure_post_4, registry_2]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_registry3).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_registry3).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Purge old images (ADR-0059)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/registry.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 4: registry_1's copy (rule W29).
+  registry_4:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_post_1, azure_post_2, azure_post_3, azure_post_4, registry_3]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_registry4).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_registry4).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Purge old images (ADR-0059)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+          SAF_BATCH_ARTIFACT: ${{ matrix.artifact }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/registry.sh
+      - name: Keep the batch's statuses
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: saf-out/${{ matrix.artifact }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Level 1: the tags saf-u-<unit> of the units that finished (provisioning/record.sh).
+  record_1:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra, azure_post_1, azure_post_2, azure_post_3, azure_post_4, github_delivery, registry_1, registry_2, registry_3, registry_4]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_record1).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_record1).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Download the deliveries' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_delivery-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Record the finished units (the tags saf-u-<unit>)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/record.sh
+
+  # Level 2: record_1's copy (rule W29).
+  record_2:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra, azure_post_1, azure_post_2, azure_post_3, azure_post_4, github_delivery, registry_1, registry_2, registry_3, registry_4, record_1]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_record2).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_record2).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Download the deliveries' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_delivery-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Record the finished units (the tags saf-u-<unit>)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/record.sh
+
+  # Level 3: record_1's copy (rule W29).
+  record_3:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra, azure_post_1, azure_post_2, azure_post_3, azure_post_4, github_delivery, registry_1, registry_2, registry_3, registry_4, record_2]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_record3).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_record3).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Download the deliveries' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_delivery-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Record the finished units (the tags saf-u-<unit>)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/record.sh
+
+  # Level 4: record_1's copy (rule W29).
+  record_4:
+    name: ${{ matrix.job }}
+    needs: [core, validate, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra, azure_post_1, azure_post_2, azure_post_3, azure_post_4, github_delivery, registry_1, registry_2, registry_3, registry_4, record_3]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.decide.outputs.planned == 'true' && needs.validate.outputs.attempt == github.run_attempt && fromJSON(needs.decide.outputs.matrix_record4).run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ matrix.githubEnvironment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.decide.outputs.matrix_record4).matrix }}
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Download the deliveries' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_delivery-b*
+          path: in
+      - name: Sign in as the environment's provisioning identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Record the finished units (the tags saf-u-<unit>)
+        shell: bash
+        env:
+          SAF_ENV_NAME: ${{ matrix.environment }}
+          SAF_PROMOTE_FROM: ${{ matrix.promoteFrom }}
+          SAF_SERVICE_CONNECTION: ${{ matrix.credential }}
+          SAF_BATCH: ${{ matrix.batch }}
+          SAF_BATCH_APPS: ${{ matrix.apps }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/record.sh
+
+  report:
+    name: report
+    needs: [core, validate, plan, plan_github, decide, azure_1, azure_2, azure_3, azure_4, github_repository, entra_plan, entra_changes, entra, azure_post_1, azure_post_2, azure_post_3, azure_post_4, github_delivery, registry_1, registry_2, registry_3, registry_4]
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: s/config
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Core at this run's commit
+        shell: bash
+        env:
+          SAF_CORE_SHA: ${{ needs.core.outputs.sha }}
+          SAF_CORE_TAG: ${{ needs.core.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          sha="$SAF_CORE_SHA"
+          tag="$SAF_CORE_TAG"
+          # >>> core fetch: the same text in every job of core's workflows (rule W22), never a script of core.
+          #     The release $tag from the public releases repository, exactly the commit $sha, without a credential.
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "no commit of core for this run"
+          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "no release tag of core for this run (vX.Y.Z or vX.Y.Z-rc.N)"
+          releases="$(jq -er .releasesRepository "$GITHUB_WORKSPACE/s/config/pipelines/inputs/core.json")"
+          [[ $releases =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "pipelines/inputs/core.json names no releases repository"
+          core="$GITHUB_WORKSPACE/s/core"
+          git init -q "$core"
+          GIT_TERMINAL_PROMPT=0 git -C "$core" -c credential.helper= fetch -q --depth 1 --no-tags "$releases.git" "refs/tags/$tag"
+          [ "$(git -C "$core" rev-parse 'FETCH_HEAD^{commit}')" = "$sha" ] || fail "the release $tag of the releases repository is not this run's commit of core"
+          git -C "$core" checkout -q --detach FETCH_HEAD
+          # <<< core fetch
+      - name: Download platform_cli
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform_cli
+          path: in/platform_cli
+      - name: The platform CLI validate built (checked against its SHA-256 first), and the pinned tools
+        shell: bash
+        env:
+          SAF_CLI_SHA256: ${{ needs.validate.outputs.cliSha256 }}
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" install node
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: Download units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: units
+          path: in/units
+      - name: Download every environment's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan_*
+          path: in
+      - name: Download the landing zones' and releases' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azure_*-b*
+          path: in
+      - name: Download the repositories' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_repository-b*
+          path: in
+      - name: Download the Entra plan's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra_plan-b*
+          path: in
+      - name: Download Entra's batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: entra-b*
+          path: in
+      - name: Download the deliveries' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: github_delivery-b*
+          path: in
+      - name: Download the registry purges' batches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: registry_*-b*
+          path: in
+      - name: Status of every app
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/s/core/pipelines/shared/scripts/core-job.sh" run provisioning/report.sh
+      - name: Keep report
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report
+          path: saf-out/report
+          retention-days: 30
+          if-no-files-found: warn
+      - name: The run's summary
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          summary="$GITHUB_WORKSPACE/saf-out/report/summary.md"
+          if [ -f "$summary" ]; then cat -- "$summary" >> "$GITHUB_STEP_SUMMARY"; fi

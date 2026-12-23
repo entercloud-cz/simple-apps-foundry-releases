@@ -1,0 +1,14 @@
+{
+  "name": ".NET 10",
+  "image": "mcr.microsoft.com/devcontainers/dotnet:3.0.1-10.0-noble@sha256:ee465314bed09435fa73562cb9339128ab026e655bddec82f1680b81672907ba",
+  "features": {
+    "ghcr.io/devcontainers/features/node:2.1.2": { "version": "22.23.5", "pnpmVersion": "none" },
+    "ghcr.io/devcontainers/features/docker-in-docker:4.1.4": { "moby": false, "dockerDashComposeVersion": "none" }
+  },
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": { "label": "app" }
+  },
+  "postStartCommand": "sh .devcontainer/install-platform-cli.sh",
+  "waitFor": "postStartCommand"
+}

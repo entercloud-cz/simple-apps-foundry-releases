@@ -1,0 +1,22 @@
+{
+  "prefix": "contoso",
+  "environmentName": "platform",
+  "environmentNaming": {
+    "convention": "role",
+    "role": "platform",
+    "token": "prod"
+  },
+  "location": "westeurope",
+  "instanceIdentities": true,
+  "hostsApps": false,
+  "entraEnvironments": [
+    "nonprod",
+    "prod"
+  ],
+  "federation": {},
+  "instancePrincipals": {},
+  "github": null,
+  "githubFederation": null,
+  "managedBy": "SAF",
+  "tags": {}
+}

@@ -1,0 +1,13 @@
+{
+  "name": "Node.js 22 + TypeScript",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:5.2.7-22-trixie@sha256:cd275c65a4b27a7790de915909be221d585fe645cf976cb1113b1ea9f62610d3",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:4.1.4": { "moby": false, "dockerDashComposeVersion": "none" }
+  },
+  "forwardPorts": [5173],
+  "portsAttributes": {
+    "5173": { "label": "app (npm run dev)" }
+  },
+  "postStartCommand": "sh .devcontainer/install-platform-cli.sh",
+  "waitFor": "postStartCommand"
+}

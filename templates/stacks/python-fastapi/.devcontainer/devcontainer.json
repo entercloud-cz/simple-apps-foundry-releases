@@ -1,0 +1,14 @@
+{
+  "name": "Python 3.13 + FastAPI",
+  "image": "mcr.microsoft.com/devcontainers/python:3.3.4-3.13-trixie@sha256:5bbf05ac5b550e812a3f7fb3c35c5e99131567f24fdb3e2d29525e5e1c6972a2",
+  "features": {
+    "ghcr.io/devcontainers/features/node:2.1.2": { "version": "22.23.5", "pnpmVersion": "none" },
+    "ghcr.io/devcontainers/features/docker-in-docker:4.1.4": { "moby": false, "dockerDashComposeVersion": "none" }
+  },
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": { "label": "app" }
+  },
+  "postStartCommand": "sh .devcontainer/install-platform-cli.sh",
+  "waitFor": "postStartCommand"
+}
